@@ -48,7 +48,7 @@ One single default `MERIDIAN()` evaluated across **12 public benchmarks** (8 pri
    - Machine-precision distinct-pair tolerance in Weiszfeld placement (`tol = 1e-12 * r2_max`), self-stopping dimension-free log-Newton chart bandwidth calibration, and per-point local chart tethering eliminate the `Covertype 581k` 2D replay seam tail (`0 / 581,012` >5%, `max_err = 1.91%`; `3D` drops `122 → 1 / 581,012`, `max_err = 5.10%`).
    - New fused tiled CUDA kernel `chart_nd` (`4 <= d <= 32`) + deterministic Haar orthogonal Morton views enables fast mega-scale local refinement for `n_components > 3`: **`2M × 48 → 10D`** fits in **`6.84 s`** (`5.13 GB` VRAM, `rec15 = 0.449`, `purity = 1.000`, `0` >5% replay).
    - Empty / disconnected `metric="precomputed"` query rows now receive `in_dist_support = 0.0`, finite novelty strictly above the reference null, and permutation-invariant open-space coordinates (never collapsing onto reference row 0).
-5. **Deeper Parameter-Free Canonicalization (`_macro.py`, `docs/design-constants.md`):**
+5. **Deeper Zero-Tuning Canonicalization (`_macro.py`, `docs/design-constants.md`):**
    - Eliminated 7 empirical constants from v0.4.0 (`surface resolution gain 0.41 → sqrt((d+2)/d) - 1`, `contrast power 0.30 → pure analytical disc law`, `heat time 5 → log(M_macro)`, `surface weight exponent 2.5 → d`, `alpha_dens 1.2 → 1.0`, `init_radius 1.5 → 1.0`, and `vol_exp = 2/d` in chart calibration) and simplified two more (`0.28 → 0.25`, `0.0413 → 0.04`).
 
 ## Installation & Setup (CPU & GPU)
