@@ -1,6 +1,27 @@
 # MERIDIAN — Multi-Scale Particle-Mesh Manifold Embedding
 
-**MERIDIAN** is a PyTorch + Numba manifold embedding algorithm designed to balance **local neighborhood fidelity** with **long-range global geometry**, unroll **general coiled 2D surfaces** (including tall/short, holed, noisy, and multi-component mixes), run **faster than both default and opt-in Adam `umap-learn` on multi-core CPUs**, support **zero-drift online `transform()`**, and scale on a single GPU to **100M+ points in ~32–39 seconds**.
+[![PyPI version](https://img.shields.io/pypi/v/meridian-embed.svg)](https://pypi.org/project/meridian-embed/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://pypi.org/project/meridian-embed/)
+
+**MERIDIAN** is a PyTorch + Numba manifold embedding algorithm designed to balance **local neighborhood fidelity** with **long-range global geometry**, unroll **general coiled 2D surfaces**, run **faster than both default and opt-in Adam `umap-learn` on multi-core CPUs**, support **zero-drift online `transform()`**, and scale on a single GPU to **100M+ points in ~32–39 seconds**.
+
+```bash
+pip install meridian-embed
+```
+
+## Benchmarks at a Glance
+
+One single default `MERIDIAN()` configuration evaluated across **12 public benchmarks** (8 primary + 4 held-out) and 100M-point synthetic stress tests — jump to the [full benchmark tables ↓](#benchmarks):
+
+| Metric | MERIDIAN v0.3.0 | `umap-learn 0.6.0` | Takeaway |
+|---|---:|---:|---|
+| **Local 15-NN Recall** (12 public sets) | **0.39** mean | 0.30 mean | **Wins 12 / 12** benchmarks |
+| **Global Distance Rank `r`** (11 non-roll sets) | **0.74** mean | 0.46 mean | **Wins 11 / 11** (+0.28 mean lift) |
+| **8-Core CPU Fit Time** (Mammoth / Immune / MNIST) | **1.50 / 2.14 / 3.11 s** | 3.42 / 5.59 / 8.71 s | **2.3–2.8× faster** vs default · **1.5–2.1×** vs Adam (`30/30` wins) |
+| **8-Start Random-Init Stability** (median `R²`) | **0.94–1.00** (mean **0.98**) | 0.03–0.51 (mean 0.15) | Consistent global layout from random starts |
+| **Coiled 2D Surface Unrolling** (50-case battery) | **49 / 50** pass (`t ≥ 0.99`) | Fails roll/hole/noise | Tall ×3, short /4, holed, noisy, roll + blobs (`0` false positives on 24 controls) |
+| **100M × 48 Single-GPU Fit** (1× H100) | **31.8–38.5 s** (`4.82 GB` alloc) | OOM without subsampling | **0 / 100M** rows >5% replay · **0.0** reference drift |
 
 ![MERIDIAN v0.3.0 vs UMAP and PaCMAP](https://raw.githubusercontent.com/openevidence/meridian/main/docs/meridian-fig1-gallery.png)
 
@@ -110,7 +131,9 @@ Y_check = loaded.transform(X_new)
 | `n_epochs` | `260` | Particle-mesh optimization steps (automatically scaled for mega-scale `N > 250,000`). |
 | `grid_size` | `512` | Maximum 2D FFT grid size (uses progressive dyadic coarsening early for speed). |
 
-## Benchmark Summary (v0.3.0)
+<a id="benchmarks"></a>
+
+## Benchmarks (v0.3.0)
 
 One locked default `MERIDIAN()` across 8 primary benchmarks plus 4 held-out public datasets never used in selection (`digits`, `USPS`, `KMNIST`, `Covertype 581k × 10` standardized continuous features). Stability is reported as **median / min** Procrustes $R^2$ over **8 fully reseeded random starts (`init="random"`)** vs the PCA-seed-42 layout:
 
