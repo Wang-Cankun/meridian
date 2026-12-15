@@ -1,0 +1,13 @@
+cff-version: 1.2.0
+message: "If you use MERIDIAN in your research, please cite it as below."
+title: "MERIDIAN: Multi-Scale Particle-Mesh Manifold Embedding"
+type: software
+version: "0.3.0"
+date-released: "2026-12-15"
+license: MIT
+repository-code: "https://github.com/openevidence/meridian"
+url: "https://github.com/openevidence/meridian"
+authors:
+  - family-names: Tarashansky
+    given-names: Alexander
+    affiliation: OpenEvidence

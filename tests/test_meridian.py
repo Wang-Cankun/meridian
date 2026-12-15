@@ -1,0 +1,401 @@
+"""Unit, contract, geodesic unrolling, and OOD novelty tests for MERIDIAN."""
+import os
+import tempfile
+import torch
+from scipy.linalg import orthogonal_procrustes
+from meridian.primitives import burer_monteiro_init, fft_cauchy_repulsion_2d
+import numpy as np
+import pytest
+from scipy.stats import spearmanr
+from sklearn.datasets import make_swiss_roll
+from sklearn.metrics import roc_auc_score
+
+from meridian import MERIDIAN
+
+
+def _make_clustered_data(n_per_cluster=150, n_clusters=6, d=20, seed=0):
+    rng = np.random.default_rng(seed)
+    centers = rng.normal(0.0, 5.0, size=(n_clusters, d))
+    Xs, ys = [], []
+    for c in range(n_clusters):
+        Xs.append(centers[c] + rng.normal(0.0, 0.7, size=(n_per_cluster, d)))
+        ys.append(np.full(n_per_cluster, c, dtype=np.int32))
+    return np.vstack(Xs).astype(np.float32), np.concatenate(ys)
+
+
+def test_fit_transform_and_zero_drift():
+    X, y = _make_clustered_data(n_per_cluster=120, n_clusters=5, d=16, seed=42)
+    X_tr, X_te = X[:500], X[500:]
+    m = MERIDIAN(n_epochs=80, seed=42, device="cpu")
+    Y_tr = m.fit_transform(X_tr)
+    assert Y_tr.shape == (500, 2)
+    assert np.isfinite(Y_tr).all()
+
+    Y_ref_before = m.embedding_.copy()
+    Y_te = m.transform(X_te)
+    assert Y_te.shape == (100, 2)
+    assert np.isfinite(Y_te).all()
+    # Zero reference drift!
+    assert np.array_equal(m.embedding_, Y_ref_before)
+
+
+def test_bit_exact_save_load():
+    X, _ = _make_clustered_data(n_per_cluster=80, n_clusters=4, d=12, seed=7)
+    m = MERIDIAN(n_epochs=60, seed=7, device="cpu").fit(X[:260])
+    Y1 = m.transform(X[260:])
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "model.pkl")
+        m.save(p)
+        m2 = MERIDIAN.load(p)
+    Y2 = m2.transform(X[260:])
+    assert np.array_equal(m.embedding_, m2.embedding_)
+    assert np.allclose(Y1, Y2, atol=1e-6)
+
+
+def test_edge_cases_and_validation():
+    rng = np.random.default_rng(1)
+    # Small N = 4 and N = 10 must not crash
+    for n in (4, 10):
+        X = rng.normal(size=(n, 5)).astype(np.float32)
+        Y = MERIDIAN(n_epochs=30, seed=42, device="cpu").fit_transform(X)
+        assert Y.shape == (n, 2) and np.isfinite(Y).all()
+
+    # N < 4 raises ValueError
+    with pytest.raises(ValueError):
+        MERIDIAN(device="cpu").fit(rng.normal(size=(3, 5)).astype(np.float32))
+
+    # NaN / Inf raises ValueError
+    X_bad = rng.normal(size=(50, 5)).astype(np.float32)
+    X_bad[3, 2] = np.nan
+    with pytest.raises(ValueError):
+        MERIDIAN(device="cpu").fit(X_bad)
+
+
+def test_translation_and_scale_invariance():
+    X, _ = _make_clustered_data(n_per_cluster=60, n_clusters=4, d=10, seed=9)
+    Y0 = MERIDIAN(n_epochs=60, seed=42, device="cpu").fit_transform(X)
+    Y_shift = MERIDIAN(n_epochs=60, seed=42, device="cpu").fit_transform(X + 10_000.0)
+    Y_scaled = MERIDIAN(n_epochs=60, seed=42, device="cpu").fit_transform(X * 1e-3)
+    # Compare pairwise distance correlation (exact layout invariance)
+    rng = np.random.default_rng(0)
+    i, j = rng.integers(0, len(X), 1000), rng.integers(0, len(X), 1000)
+    d0 = np.linalg.norm(Y0[i] - Y0[j], axis=1)
+    ds = np.linalg.norm(Y_shift[i] - Y_shift[j], axis=1)
+    dsc = np.linalg.norm(Y_scaled[i] - Y_scaled[j], axis=1)
+    assert spearmanr(d0, ds).statistic > 0.999
+    assert spearmanr(d0, dsc).statistic > 0.999
+
+
+def test_swiss_roll_unrolls_and_sphere_stays_ambient():
+    # 1. Swiss Roll must trigger alpha_geo > 0.4 and unroll cleanly (t-Spearman >= 0.98)
+    X_sw, t_sw = make_swiss_roll(n_samples=1800, noise=0.05, random_state=42)
+    m_sw = MERIDIAN(n_epochs=100, seed=42, device="cpu").fit(X_sw.astype(np.float32))
+    assert m_sw.alpha_geo_ > 0.4
+    Yc = m_sw.embedding_ - m_sw.embedding_.mean(0, keepdims=True)
+    best_r = max(
+        abs(float(spearmanr(Yc[:, 0] * np.cos(a) + Yc[:, 1] * np.sin(a), t_sw).statistic))
+        for a in np.linspace(0, np.pi, 36, endpoint=False)
+    )
+    assert best_r >= 0.98, f"Expected Swiss Roll t-Spearman >= 0.98, got {best_r:.4f}"
+
+    # 2. Hollow 3D sphere (positive Gaussian curvature K > 0) must NOT trigger geodesic unrolling
+    rng = np.random.default_rng(7)
+    X_sp = rng.normal(size=(1200, 3))
+    X_sp /= np.linalg.norm(X_sp, axis=1, keepdims=True)
+    m_sp = MERIDIAN(n_epochs=60, seed=42, device="cpu").fit(X_sp.astype(np.float32))
+    assert m_sp.alpha_geo_ == 0.0, f"Expected sphere alpha_geo == 0.0, got {m_sp.alpha_geo_}"
+
+
+def _t_spearman(Y, t):
+    Yc = Y - Y.mean(0, keepdims=True)
+    return max(
+        abs(float(spearmanr(Yc[:, 0] * np.cos(a) + Yc[:, 1] * np.sin(a), t).statistic))
+        for a in np.linspace(0, np.pi, 90, endpoint=False)
+    )
+
+
+def test_unrolling_survives_a_hole_a_thin_ribbon_and_noise():
+    X, t = make_swiss_roll(n_samples=5000, noise=0.05, random_state=3)
+    h = X[:, 1].copy()
+    cases = {
+        "hole": X[~((t > 8.0) & (t < 11.5) & (h > 6.0) & (h < 15.0))],
+        "ribbon": X * np.array([1.0, 0.25, 1.0]),
+        "noisy": X + 0.6 * np.random.default_rng(0).normal(size=X.shape),
+    }
+    keep = {"hole": ~((t > 8.0) & (t < 11.5) & (h > 6.0) & (h < 15.0))}
+    for name, Xc in cases.items():
+        m = MERIDIAN(n_epochs=120, seed=42, device="cpu").fit(Xc.astype(np.float32))
+        tc = t[keep[name]] if name in keep else t
+        assert m.alpha_geo_ > 0.5, f"{name}: alpha {m.alpha_geo_:.3f}"
+        r = _t_spearman(m.embedding_, tc)
+        assert r >= 0.97, f"{name}: t-Spearman {r:.4f}"
+
+
+def test_each_component_decides_on_its_own_whether_to_unroll():
+    X, t = make_swiss_roll(n_samples=4000, noise=0.05, random_state=5)
+    rng = np.random.default_rng(5)
+    centers = np.array([[60.0, 10.0, 0.0], [-55.0, 10.0, 20.0], [0.0, 10.0, -60.0]])
+    blobs = np.concatenate([c + 2.0 * rng.normal(size=(500, 3)) for c in centers])
+    lab = np.r_[np.zeros(len(X), int), np.repeat(np.arange(1, 4), 500)]
+    m = MERIDIAN(n_epochs=120, seed=42, device="cpu").fit(np.concatenate([X, blobs]).astype(np.float32))
+    Y = m.embedding_
+    assert _t_spearman(Y[lab == 0], t) >= 0.95
+    # Blobs keep ambient geometry: compact, and every blob point's nearest map neighbour is in its blob.
+    roll_radius = np.sqrt(((Y[lab == 0] - Y[lab == 0].mean(0)) ** 2).sum(1).mean())
+    for b in (1, 2, 3):
+        Yb = Y[lab == b]
+        assert np.sqrt(((Yb - Yb.mean(0)) ** 2).sum(1).mean()) < 0.3 * roll_radius
+        d = np.linalg.norm(Y[None, :, :] - Yb[::10, None, :], axis=2)
+        d[np.arange(len(d)), np.nonzero(lab == b)[0][::10]] = np.inf
+        assert (lab[d.argmin(1)] == b).all()
+    # Only some patches (the roll's) carry a blend weight.
+    a = m.geodesic_diag_["alpha_patch"].numpy()
+    assert (a > 0.5).any() and (a == 0.0).any()
+
+
+def test_curved_closed_and_thick_shapes_are_never_unrolled():
+    rng = np.random.default_rng(1)
+    a, z = rng.uniform(0, 2 * np.pi, 3000), rng.uniform(0, 4, 3000)
+    b = rng.uniform(0, 2 * np.pi, 3000)
+    u, w = rng.uniform(-1, 1, 3000), rng.uniform(-1, 1, 3000)
+    shapes = {
+        "cylinder": np.c_[np.cos(a), np.sin(a), z],
+        "torus": np.c_[(3 + np.cos(b)) * np.cos(a), (3 + np.cos(b)) * np.sin(a), np.sin(b)],
+        "saddle": np.c_[u, w, 1.5 * (u * u - w * w)],
+        "flat": np.c_[u, w, np.zeros(3000)],
+        "ball": rng.normal(size=(3000, 3)),
+        "clusters": np.concatenate([c + rng.normal(size=(600, 12)) for c in rng.normal(0, 6, size=(5, 12))]),
+    }
+    for name, Xs in shapes.items():
+        m = MERIDIAN(n_epochs=40, seed=42, device="cpu").fit(Xs.astype(np.float32))
+        assert m.alpha_geo_ == 0.0, f"{name}: alpha {m.alpha_geo_}"
+
+
+def test_ood_detection_and_whitespace_placement():
+    X, y = _make_clustered_data(n_per_cluster=160, n_clusters=6, d=24, seed=11)
+    in_mask = y < 5
+    X_in = X[in_mask]
+    X_ood = X[~in_mask]
+    perm = np.random.default_rng(11).permutation(len(X_in))
+    X_tr, X_te = X_in[perm[:650]], X_in[perm[650:]]
+
+    m = MERIDIAN(n_epochs=100, seed=42, device="cpu").fit(X_tr)
+    ri = m.transform_with_diagnostics(X_te, compute_ift=True)
+    ro = m.transform_with_diagnostics(X_ood, compute_ift=False)
+
+    assert "novelty" in ri and "in_dist_support" in ri and "distortion_kl" in ri
+    assert "crowding_anisotropy" in ri and "jacobian_norm" in ri
+    assert "crowding_anisotropy" not in ro  # compute_ift=False skips IFT cleanly
+
+    labels = np.concatenate([np.zeros(len(X_te)), np.ones(len(X_ood))])
+    scores = np.concatenate([ri["novelty"], ro["novelty"]])
+    auroc = float(roc_auc_score(labels, scores))
+    assert auroc >= 0.95, f"Expected clean OOD AUROC >= 0.95, got {auroc:.4f}"
+    # In-distribution support must be much higher for ID than OOD
+    assert float(ri["in_dist_support"].mean()) > float(ro["in_dist_support"].mean()) + 0.3
+
+
+def _make_clustered(n_clusters=8, pts_per=250, dim=30, seed=42):
+    rng = np.random.default_rng(seed)
+    X_list, y_list = [], []
+    for c in range(n_clusters):
+        ctr = rng.normal(0, 7.0, size=(1, dim))
+        X_list.append((ctr + rng.normal(0, 0.7, size=(pts_per, dim))).astype(np.float32))
+        y_list.append(np.full(pts_per, c, dtype=np.int32))
+    return np.vstack(X_list), np.concatenate(y_list)
+
+
+def test_fft_cauchy_matches_exact_on2():
+    rng = np.random.default_rng(0)
+    Y = torch.tensor(rng.normal(0, 5.0, size=(800, 2)).astype(np.float32))
+    diff = Y.unsqueeze(1) - Y.unsqueeze(0)
+    r2 = (diff * diff).sum(dim=2)
+    inv1 = 1.0 / (1.0 + r2)
+    Z_exact = float(inv1.sum().item())
+    g_exact = (-4.0 / Z_exact) * (diff * (inv1 * inv1).unsqueeze(2)).sum(dim=1)
+    g_fft, Z_fft = fft_cauchy_repulsion_2d(Y, grid_size=256, beta_rep=1.0)
+    assert abs(Z_fft - Z_exact) / Z_exact < 0.01
+    cos = float((g_fft * g_exact).sum() / (torch.norm(g_fft) * torch.norm(g_exact)))
+    assert cos > 0.9995
+
+
+def test_burer_monteiro_random_init_invariance():
+    rng = np.random.default_rng(7)
+    C = torch.tensor(rng.normal(0, 6.0, size=(160, 25)).astype(np.float32))
+    D = torch.cdist(C, C)
+    D.fill_diagonal_(0.0)
+    masses = torch.ones(160)
+    Z_pca = burer_monteiro_init(D, masses=masses, init="pca", seed=42).numpy()
+    Z_rnd = burer_monteiro_init(D, masses=masses, init="random", seed=999).numpy()
+    A = Z_pca - Z_pca.mean(0); A /= np.linalg.norm(A)
+    B = Z_rnd - Z_rnd.mean(0); B /= np.linalg.norm(B)
+    R, _ = orthogonal_procrustes(B, A)
+    r2 = 1.0 - np.sum((A - B @ R) ** 2)
+    assert r2 > 0.995
+
+
+def test_fit_transform_stability_and_global_local():
+    X, y = _make_clustered(n_clusters=8, pts_per=200, dim=30, seed=11)
+    m_pca = MERIDIAN(seed=42, device="cpu", n_epochs=140)
+    Y_pca = m_pca.fit_transform(X)
+    m_rnd = MERIDIAN(init="random", seed=999, device="cpu", n_epochs=140)
+    Y_rnd = m_rnd.fit_transform(X)
+    assert Y_pca.shape == (len(X), 2) and np.isfinite(Y_pca).all()
+
+    # Global Procrustes stability between init="pca" and init="random"
+    A = Y_pca - Y_pca.mean(0); A /= np.linalg.norm(A)
+    B = Y_rnd - Y_rnd.mean(0); B /= np.linalg.norm(B)
+    R, _ = orthogonal_procrustes(B, A)
+    r2 = 1.0 - np.sum((A - B @ R) ** 2)
+    assert r2 > 0.88, f"Expected random-init Procrustes R^2 > 0.88, got {r2:.3f}"
+
+    # Global pairwise distance Spearman r
+    rng = np.random.default_rng(42)
+    i = rng.integers(0, len(X), 10000)
+    j = rng.integers(0, len(X), 10000)
+    r_sp = spearmanr(np.linalg.norm(X[i] - X[j], axis=1), np.linalg.norm(Y_pca[i] - Y_pca[j], axis=1)).statistic
+    assert r_sp > 0.65, f"Expected global Spearman > 0.65, got {r_sp:.3f}"
+
+
+def test_zero_drift_online_transform_ood_and_save_load():
+    X, y = _make_clustered(n_clusters=8, pts_per=200, dim=25, seed=21)
+    X_tr, y_tr = X[y < 7], y[y < 7]
+    X_ood = X[y == 7]
+    rng = np.random.default_rng(5)
+    X_in = X_tr[::10] + rng.normal(0, 0.15, size=X_tr[::10].shape).astype(np.float32)
+
+    m = MERIDIAN(seed=42, device="cpu", n_epochs=120).fit(X_tr)
+    Y_before = m.embedding_.copy()
+
+    res_in = m.transform_with_diagnostics(X_in, compute_ift=True)
+    res_ood = m.transform_with_diagnostics(X_ood, compute_ift=True)
+
+    # Exact 0.0 reference drift
+    assert float(np.max(np.abs(m.embedding_ - Y_before))) == 0.0
+    # Diagnostics present & finite
+    for key in ("Y", "novelty", "in_dist_support", "distortion_kl", "crowding_anisotropy", "jacobian_norm"):
+        assert key in res_in and np.isfinite(res_in[key]).all()
+    # OOD novelty strictly separates unseen cluster from in-distribution
+    assert res_ood["novelty"].mean() > res_in["novelty"].mean() * 1.5
+    assert res_in["in_dist_support"].mean() > 0.85
+    assert res_ood["in_dist_support"].mean() < 0.25
+
+    # Save & load bit-for-bit equality
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "model.meridian")
+        m.save(p)
+        m2 = MERIDIAN.load(p)
+        Y_in_2 = m2.transform(X_in)
+        np.testing.assert_allclose(res_in["Y"], Y_in_2, rtol=1e-5, atol=1e-5)
+
+
+def test_translation_invariance_and_edge_cases():
+    X, _ = _make_clustered(n_clusters=5, pts_per=60, dim=12, seed=99)
+    # Huge translation shift (+1e5) would break uncentered float32 ||x||^2 - 2 x.c!
+    X_shifted = (X.astype(np.float64) + 1e5).astype(np.float64)
+    m1 = MERIDIAN(seed=42, device="cpu", n_epochs=80).fit(X)
+    m2 = MERIDIAN(seed=42, device="cpu", n_epochs=80).fit(X_shifted)
+    A = m1.embedding_ - m1.embedding_.mean(0); A /= np.linalg.norm(A)
+    B = m2.embedding_ - m2.embedding_.mean(0); B /= np.linalg.norm(B)
+    R, _ = orthogonal_procrustes(B, A)
+    r2 = 1.0 - np.sum((A - B @ R) ** 2)
+    assert r2 > 0.999, f"Translation invariance failed: R^2={r2:.4f}"
+
+    # Tiny dataset (N=8 < default n_neighbors=15) must work cleanly without crashing
+    Y_tiny = MERIDIAN(seed=42, device="cpu", n_epochs=40).fit_transform(X[:8])
+    assert Y_tiny.shape == (8, 2) and np.isfinite(Y_tiny).all()
+
+    # NaN / Inf must raise ValueError cleanly
+    X_bad = X[:20].copy()
+    X_bad[0, 0] = np.nan
+    try:
+        MERIDIAN(device="cpu").fit(X_bad)
+        assert False, "Expected ValueError on NaN input"
+    except ValueError:
+        pass
+
+
+def test_megascale_scale_overflow_and_determinism():
+    from meridian.megascale import fit_meridian_megascale
+    X, _ = _make_clustered(n_clusters=6, pts_per=200, dim=16, seed=77)
+    # Scale by 1e4 -> squared norms ~ 1e10 >> 65,504 (would crash unscaled FP16!)
+    X_big = (X.astype(np.float64) * 1e4 + 5e5)
+    m1 = MERIDIAN(seed=42, device="cpu", n_epochs=60)
+    fit_meridian_megascale(m1, X_big, atlas_size=400, n_polish_epochs=8, chunk_size=500, verbose=False)
+    m2 = MERIDIAN(seed=42, device="cpu", n_epochs=60)
+    fit_meridian_megascale(m2, X_big, atlas_size=400, n_polish_epochs=8, chunk_size=500, verbose=False)
+    assert np.isfinite(m1.embedding_).all()
+    # Deterministic repeatability on same seed
+    np.testing.assert_allclose(m1.embedding_, m2.embedding_, rtol=1e-4, atol=1e-4)
+    # Zero reference drift and finite transform on scaled inputs
+    Y_before = m1.embedding_.copy()
+    Y_tr = m1.transform(X_big[:100])
+    assert float(np.max(np.abs(m1.embedding_ - Y_before))) == 0.0
+    assert np.isfinite(Y_tr).all()
+
+
+def test_a_model_saved_before_v03_loads_and_projects_like_a_fresh_one(tmp_path):
+    X, y = _make_clustered_data(n_per_cluster=150, n_clusters=6, d=20, seed=4)
+    rng = np.random.default_rng(4)
+    q = np.concatenate([X[::9] + 0.1 * rng.normal(size=X[::9].shape), 9.0 * rng.normal(size=(40, 20))]).astype(np.float32)
+    m = MERIDIAN(n_epochs=60, seed=42, device="cpu").fit(X)
+    fresh = m.transform_with_diagnostics(q, compute_ift=False)
+    # What a v0.2 file holds: no open-space moves, and a novelty state of another form.
+    old = {k: v for k, v in m.__dict__.items() if k not in ("_dev_cache", "_shift_ref", "_patch_size", "_stream_max")}
+    old["_ood_state"] = {"W": None, "X_ref_wn": None}
+    import pickle
+    path = tmp_path / "old.meridian"
+    with open(path, "wb") as f:
+        pickle.dump(old, f)
+    loaded = MERIDIAN.load(str(path))
+    again = loaded.transform_with_diagnostics(q, compute_ift=False)
+    for key in ("Y", "novelty", "in_dist_support"):
+        np.testing.assert_allclose(again[key], fresh[key], rtol=1e-5, atol=1e-5)
+    assert np.array_equal(loaded.embedding_, m.embedding_)
+
+
+def test_a_query_at_a_fitted_row_stays_with_it_and_leaves_continuously():
+    rng = np.random.default_rng(8)
+    X, _ = _make_clustered_data(n_per_cluster=200, n_clusters=5, d=16, seed=8)
+    X[:25] += 6.0 * rng.normal(size=(25, 16)).astype(np.float32)          # a few fitted outliers
+    m = MERIDIAN(n_epochs=60, seed=42, device="cpu").fit(X)
+    span = np.ptp(m.embedding_, axis=0).max()
+    step = rng.normal(size=(25, 16)).astype(np.float32)
+    step /= np.linalg.norm(step, axis=1, keepdims=True)
+    gap = np.sort(np.linalg.norm(X[:25, None] - X[None], axis=2), axis=1)[:, 1:2]   # to the nearest other fitted row
+    moved = [np.linalg.norm(m.transform(X[:25] + f * gap * step) - m.embedding_[:25], axis=1) / span
+             for f in (0.0, 1e-4, 1e-2, 3.0)]
+    # The most isolated rows of the fit score as novel, yet projected again they keep to
+    # the local step; a tiny offset changes that by a tiny amount, a large one by a lot.
+    assert np.abs(moved[1] - moved[0]).max() < 1e-3
+    assert np.abs(moved[2] - moved[0]).max() < 0.02
+    assert (moved[3] - moved[0]).max() > 0.05
+
+
+def test_edge_case_regressions():
+    from meridian.geodesic import _denoised_graph
+    from meridian.meridian import _intrinsic_dim_w2d
+
+    # 1. Empty-patch _denoised_graph must never produce NaN collapse
+    rng = np.random.default_rng(11)
+    X_pts = torch.as_tensor(rng.normal(size=(500, 8)).astype(np.float32))
+    assign = torch.as_tensor(rng.integers(2, 50, size=500), dtype=torch.long)  # patches 0 & 1 empty
+    knn_idx = torch.as_tensor(rng.integers(0, 500, size=(500, 15)), dtype=torch.long)
+    _, _, cnt = _denoised_graph(X_pts, knn_idx, assign, 50)
+    assert float(cnt[0]) == 0.0 and float(cnt[1]) == 0.0 and float(cnt.sum()) == 500.0
+
+    # 2. Small-magnitude inputs (1e-13) must scale identically to unit-scale inputs
+    X_c, _ = _make_clustered(n_clusters=4, pts_per=60, dim=12, seed=21)
+    Y_ref = MERIDIAN(seed=42, device="cpu", n_epochs=60).fit_transform(X_c)
+    Y_tiny = MERIDIAN(seed=42, device="cpu", n_epochs=60).fit_transform(X_c.astype(np.float64) * 1e-13)
+    assert np.isfinite(Y_tiny).all()
+    np.testing.assert_allclose(Y_tiny, Y_ref, rtol=1e-3, atol=1e-2)
+
+    # 3. 25% exact duplicate rows must not collapse intrinsic dimension estimate to 2D
+    X_hd = rng.normal(size=(800, 20)).astype(np.float32)
+    X_dup = np.vstack([X_hd, X_hd[:200]])  # 25% duplicates
+    D_clean = torch.cdist(torch.as_tensor(X_hd), torch.as_tensor(X_hd))
+    D_dup = torch.cdist(torch.as_tensor(X_dup), torch.as_tensor(X_dup))
+    d_clean, _ = _intrinsic_dim_w2d(torch.topk(D_clean, k=16, dim=1, largest=False).values[:, 1:])
+    d_dup, w_dup = _intrinsic_dim_w2d(torch.topk(D_dup, k=16, dim=1, largest=False).values[:, 1:])
+    assert d_dup > 6.0 and w_dup < 0.1 and abs(d_dup - d_clean) / d_clean < 0.25

@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "meridian-embed"
+version = "0.3.0"
+description = "MERIDIAN: Multi-Scale Particle-Mesh Manifold Embedding — a fast, globally faithful, zero-drift online successor to UMAP."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Alexander Tarashansky" },
+]
+keywords = [
+    "dimensionality-reduction",
+    "manifold-learning",
+    "umap",
+    "visualization",
+    "single-cell",
+    "pytorch",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Visualization",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "torch>=2.1",
+    "numba>=0.59",
+]
+
+[project.urls]
+Homepage = "https://github.com/openevidence/meridian"
+Repository = "https://github.com/openevidence/meridian"
+Issues = "https://github.com/openevidence/meridian/issues"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+    "scikit-learn>=1.3",
+]
+cuda = [
+    "cuda-bindings>=12.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

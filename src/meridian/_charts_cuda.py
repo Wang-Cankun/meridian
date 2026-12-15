@@ -1,0 +1,112 @@
+"""Fused chart steps for CUDA. Optional: torch-only builds use the tensor path."""
+from __future__ import annotations
+
+import torch
+
+from ._cuda import launch
+
+# One thread per point, one block per 1024-point chart. Positions, gradients
+# and the reduction scratch stay in shared memory across solver iterations.
+# Only the sparse graph and the map are read from global memory.
+_SOURCE = r"""
+constexpr int N = 1024;
+
+__device__ float average(float value, float* scratch) {
+    const int i = threadIdx.x;
+    scratch[i] = value;
+    __syncthreads();
+    for (int stride = N / 2; stride; stride /= 2) {
+        if (i < stride) scratch[i] += scratch[i + stride];
+        __syncthreads();
+    }
+    const float mean = scratch[0] / N;
+    __syncthreads();
+    return mean;
+}
+
+__device__ float distance2(float2 a, float2 b) {
+    const float dx = a.x - b.x, dy = a.y - b.y;
+    return dx * dx + dy * dy;
+}
+
+extern "C" __global__ __launch_bounds__(N) void chart(
+    float2* positions, const long long* indices, const float* weights,
+    const int k, const int steps
+) {
+    __shared__ float2 initial[N], current[N], reverse[N];
+    __shared__ float scratch[N];
+    const int i = threadIdx.x;
+    const int row = blockIdx.x * N + i, first = row * k;
+    const float frac = float(k) / N;
+    float2 z = positions[row];
+    initial[i] = z;
+    float h2 = average(z.x*z.x + z.y*z.y, scratch) * frac;
+    float count;
+    for (int t = 0; t < 3; ++t) {
+        const float inverse = 1.f / fmaxf(h2, 1e-12f);
+        float mass = 0.f;
+        #pragma unroll 8
+        for (int j = 0; j < N; ++j) {
+            const float r = distance2(z, initial[j]) * inverse;
+            if (j != i) mass += 1.f / (1.f + r*r);
+        }
+        count = fmaxf(average(mass, scratch), 1e-6f);
+        if (t < 2) h2 *= k / count;
+    }
+    h2 = fmaxf(h2, 1e-12f);
+    const float h = sqrtf(h2);
+    float mass = 0.f;
+    for (int j = 0; j < k; ++j) {
+        const float r = distance2(z, initial[indices[first + j]]) / h2;
+        mass += 1.f / (1.f + r*r);
+    }
+    const float excess = fmaxf(average(mass/k, scratch) * (N-1) / count - 1.f, 0.f);
+    const float tether = frac / (excess*excess + frac);
+    z.x /= h; z.y /= h;
+    initial[i] = z;
+    float mx = 0, my = 0, v = 0;
+    for (int t = 0; t < steps; ++t) {
+        current[i] = z;
+        reverse[i] = make_float2(0.f, 0.f);
+        __syncthreads();
+        float ax = 0, ay = 0;
+        for (int j = first; j < first + k; ++j) {
+            const int target = indices[j];
+            const float2 a = current[target];
+            const float r = distance2(z, a);
+            const float w = .5f * weights[j] * r / (1.f + r*r);
+            const float dx = w * (z.x - a.x), dy = w * (z.y - a.y);
+            ax += dx; ay += dy;
+            atomicAdd(&reverse[target].x, -dx);
+            atomicAdd(&reverse[target].y, -dy);
+        }
+        float fx = 0, fy = 0;
+        #pragma unroll 8
+        for (int j = 0; j < N; ++j) {
+            const float2 a = current[j], b = initial[j];
+            const float r = distance2(z, a), s = distance2(z, b);
+            const float q = 1.f / (1.f + r*r);
+            const float w = r*q*q + .25f / (1.f + r), u = .25f / (1.f + s);
+            fx += w * (z.x - a.x) - u * (z.x - b.x);
+            fy += w * (z.y - a.y) - u * (z.y - b.y);
+        }
+        __syncthreads();
+        const float dx = ax + reverse[i].x - fx/count + tether * (z.x - initial[i].x);
+        const float dy = ay + reverse[i].y - fy/count + tether * (z.y - initial[i].y);
+        mx = .8f*mx + .2f*dx; my = .8f*my + .2f*dy;
+        v = .95f*v + .05f*(dx*dx + dy*dy);
+        const float u = float(t) / steps;
+        const float step = .5f * (1.f - u*u) / (sqrtf(v) + 1e-6f);
+        z.x -= step*mx; z.y -= step*my;
+    }
+    positions[row] = make_float2(z.x*h, z.y*h);
+}
+"""
+
+
+def optimize_cuda(z, idx, weights, steps):
+    """Run in-place on the current PyTorch stream if CUDA bindings are present."""
+    assert z.shape[1:] == (1024, 2) and idx.shape == weights.shape
+    assert idx.dtype == torch.int64 and z.dtype == weights.dtype == torch.float32
+    return launch(_SOURCE, b"chart", (z, idx, weights), (idx.shape[-1], steps),
+                  len(z), 1024, fast_math=True)
