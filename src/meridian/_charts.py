@@ -24,15 +24,35 @@ def _interleave(x):
     return (x | (x << 1)) & 0x5555555555555555
 
 
+def _interleave_3d(x):
+    x = x & 0x1FFFFF
+    x = (x | (x << 32)) & 0x1F00000000FFFF
+    x = (x | (x << 16)) & 0x1F0000FF0000FF
+    x = (x | (x << 8)) & 0x100F00F00F00F00F
+    x = (x | (x << 4)) & 0x10C30C30C30C30C3
+    return (x | (x << 2)) & 0x1249249249249249
+
+
 def _morton(y):
-    """Locality-preserving keys with one common unit on the two axes."""
-    low = y.amin(0)
-    unit = ((1 << 24) - 1) / (y.amax(0) - low).amax().clamp_min(1e-12)
+    """Locality-preserving Morton Z-order keys in 2D or 3D (or leading 3 axes for d>3)."""
+    dim = y.shape[1]
+    if dim == 2:
+        low = y.amin(0)
+        unit = ((1 << 24) - 1) / (y.amax(0) - low).amax().clamp_min(1e-12)
+        keys = torch.empty(len(y), device=y.device, dtype=torch.long)
+        for first in range(0, len(y), 1 << 20):
+            sl = slice(first, first + (1 << 20))
+            xy = ((y[sl] - low) * unit).long()
+            keys[sl] = _interleave(xy[:, 0]) | (_interleave(xy[:, 1]) << 1)
+        return keys
+    y3 = y[:, :3]
+    low = y3.amin(0)
+    unit = ((1 << 21) - 1) / (y3.amax(0) - low).amax().clamp_min(1e-12)
     keys = torch.empty(len(y), device=y.device, dtype=torch.long)
     for first in range(0, len(y), 1 << 20):
         sl = slice(first, first + (1 << 20))
-        xy = ((y[sl] - low) * unit).long()
-        keys[sl] = _interleave(xy[:, 0]) | (_interleave(xy[:, 1]) << 1)
+        xyz = ((y3[sl] - low) * unit).long().clamp_(0, (1 << 21) - 1)
+        keys[sl] = _interleave_3d(xyz[:, 0]) | (_interleave_3d(xyz[:, 1]) << 1) | (_interleave_3d(xyz[:, 2]) << 2)
     return keys
 
 
@@ -57,18 +77,19 @@ def _field(weights, q, sources):
 
 
 def _optimize(y, idx, weights, steps):
-    """Portable reference of the fused accelerator in _charts_cuda."""
+    """Portable reference of the fused accelerator in _charts_cuda (2D, 3D, and d>3)."""
     groups, size, k = idx.shape
+    out_dim = y.shape[-1]
+    vol_exp = 2.0 / float(out_dim)
     d2 = _squared_distance(y, y)
-    h2 = y.square().sum(2).mean(1)[:, None, None] * (k / size)
-    # Disc mass scales as radius squared in two dimensions. Two fixed-point
-    # corrections bring nonuniform maps near the requested neighbor count.
+    h2 = y.square().sum(2).mean(1)[:, None, None] * ((k / size) ** vol_exp)
+    # Ball volume scales as radius^d; two fixed-point updates match neighbor mass to k.
     for t in range(3):
         q = (1 + (d2 / h2.clamp_min(1e-12)).square()).reciprocal_()
         q.diagonal(dim1=1, dim2=2).zero_()
         count = q.sum(2).mean(1)[:, None, None].clamp_min(1e-6)
         if t < 2:
-            h2 = h2 * (k / count)
+            h2 = h2 * ((k / count) ** vol_exp)
     h = h2.clamp_min(1e-12).sqrt()
     # Compare the graph's support to a random permutation of this same
     # chart. If no excess support exists, don't manufacture local islands.
@@ -82,11 +103,11 @@ def _optimize(y, idx, weights, steps):
     ids = idx + torch.arange(groups, device=y.device)[:, None, None] * size
     m = v = 0.0
     for t in range(steps):
-        delta = z[:, :, None] - z.reshape(-1, 2)[ids]
+        delta = z[:, :, None] - z.reshape(-1, out_dim)[ids]
         r = delta.square().sum(-1)
         edge = (weights * r / (1 + r.square()))[..., None] * delta
         graph = edge.sum(2)
-        graph.view(-1, 2).index_add_(0, ids.flatten(), -edge.view(-1, 2))
+        graph.view(-1, out_dim).index_add_(0, ids.flatten(), -edge.view(-1, out_dim))
         # Gradient of the fixed-normalization rank objective plus an energy
         # distance to the original point cloud with kernel -log(1+r). The
         # latter resists false holes without fixing points to their old sites.
@@ -105,13 +126,18 @@ def _solve(x, y, k, steps):
     center = y.mean(1, keepdim=True)
     z = (y - center).contiguous()
     if y.is_cuda and torch.version.cuda and z.size(1) == _WIDTH:
-        from ._charts_cuda import optimize_cuda
-        if optimize_cuda(z, idx, weights, steps):
-            return z + center
+        if z.size(2) == 2:
+            from ._charts_cuda import optimize_cuda
+            if optimize_cuda(z, idx, weights, steps):
+                return z + center
+        elif z.size(2) == 3:
+            from ._charts_cuda import optimize_cuda_3d
+            if optimize_cuda_3d(z, idx, weights, steps):
+                return z + center
     return _optimize(z, idx, weights, steps) + center
 
 
-def refine(x, y, k, steps, device, mean, scale):
+def refine(x, y, k, steps, device, mean, scale, metric="euclidean"):
     """Solve overlapping charts at four angles, reading each feature block once.
 
     The fitted map is stored on the host; besides sorting its coordinates,
@@ -129,14 +155,30 @@ def refine(x, y, k, steps, device, mean, scale):
     del keys
     out = torch.empty_like(host_y)
     host_x = torch.from_numpy(x) if min(x.strides) >= 0 and x.flags.writeable else None
-    shift = torch.as_tensor(mean, device=device, dtype=torch.float64)
+    shift = torch.as_tensor(mean, device=device, dtype=torch.float64) if mean is not None else None
     # A Morton partition is axis-aligned. Bisect its angular gaps twice:
     # 0° (the full-map sort), 45°, 22.5°, -22.5°. The latter two complete
     # an even covering modulo 90° without another device transfer of X.
-    c, s = np.cos(np.pi / 8), np.sin(np.pi / 8)
-    rotations = torch.tensor([[[1., 1.], [-1., 1.]],
-                              [[c, s], [-s, c]],
-                              [[c, -s], [s, c]]], device=device, dtype=host_y.dtype)
+    out_dim = host_y.shape[1]
+    if out_dim == 2:
+        c, s = np.cos(np.pi / 8), np.sin(np.pi / 8)
+        rotations = torch.tensor([[[1., 1.], [-1., 1.]],
+                                  [[c, s], [-s, c]],
+                                  [[c, -s], [s, c]]], device=device, dtype=host_y.dtype)
+    else:
+        a = np.cos(np.pi / 4)
+        rz = np.array([[a, -a, 0.0], [a, a, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+        rx = np.array([[1.0, 0.0, 0.0], [0.0, a, -a], [0.0, a, a]], dtype=np.float32)
+        ry = np.array([[a, 0.0, a], [0.0, 1.0, 0.0], [-a, 0.0, a]], dtype=np.float32)
+        if out_dim == 3:
+            rotations = torch.as_tensor(np.stack([rz, rx, ry], axis=0), device=device, dtype=host_y.dtype)
+        else:
+            mats = []
+            for r3 in (rz, rx, ry):
+                m_rot = np.eye(out_dim, dtype=np.float32)
+                m_rot[:3, :3] = r3
+                mats.append(m_rot)
+            rotations = torch.as_tensor(np.stack(mats, axis=0), device=device, dtype=host_y.dtype)
     # A partial last chart borrows context from its left neighbor, but
     # updates only its own rows. No padding or duplicate points in a chart.
     limit = (128 if device.type == "cuda" else 4) * size
@@ -145,22 +187,25 @@ def refine(x, y, k, steps, device, mean, scale):
         ids = order[start:min(start + limit, full)]
         feats = host_x.index_select(0, ids) if host_x is not None else torch.from_numpy(x[ids.numpy()])
         coords = host_y.index_select(0, ids)
-        refined = _refine_group(feats, coords, shift, scale, k, steps, size, rotations)
+        refined = _refine_group(feats, coords, shift, scale, k, steps, size, rotations, device, metric)
         out.index_copy_(0, ids, refined)
     if full < n:
         ids = order[-size:]
         feats = torch.from_numpy(x[ids.numpy()])
-        tail = _refine_group(feats, host_y[ids], shift, scale, k, steps, size, rotations)
+        tail = _refine_group(feats, host_y[ids], shift, scale, k, steps, size, rotations, device, metric)
         out[order[full:]] = tail[full-n:]
     return out.numpy()
 
 
-def _refine_group(x, y, shift, scale, k, steps, size, rotations):
-    u = ((x.to(shift.device).double() - shift) / scale).float()
-    v = y.to(shift.device)
-    v = _solve(u.view(-1, size, u.shape[1]), v.view(-1, size, 2), k, steps).reshape(-1, 2)
+def _refine_group(x, y, shift, scale, k, steps, size, rotations, device, metric="euclidean"):
+    from ._metrics import normalize_chunk_torch
+
+    out_dim = y.shape[1]
+    u = normalize_chunk_torch(x.to(device), metric, shift, scale)
+    v = y.to(device)
+    v = _solve(u.view(-1, size, u.shape[1]), v.view(-1, size, out_dim), k, steps).reshape(-1, out_dim)
     for rotation in rotations:
         order = _morton(v @ rotation).argsort(stable=True)
-        updated = _solve(u[order].view(-1, size, u.shape[1]), v[order].view(-1, size, 2), k, steps)
-        v[order] = updated.view(-1, 2)
+        updated = _solve(u[order].view(-1, size, u.shape[1]), v[order].view(-1, size, out_dim), k, steps)
+        v[order] = updated.view(-1, out_dim)
     return v.cpu()

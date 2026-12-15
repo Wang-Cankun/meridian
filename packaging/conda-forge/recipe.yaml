@@ -1,0 +1,60 @@
+# Template for conda-forge/staged-recipes (recipes/meridian-embed/recipe.yaml).
+# Set `version` and `sha256` to the released sdist on PyPI before submitting.
+schema_version: 1
+
+context:
+  name: meridian-embed
+  version: "0.4.0"
+  python_min: "3.10"
+
+package:
+  name: ${{ name|lower }}
+  version: ${{ version }}
+
+source:
+  url: https://pypi.org/packages/source/${{ name[0] }}/${{ name }}/meridian_embed-${{ version }}.tar.gz
+  sha256: f631a7ae9e5f7278e24c3229e93fd00845d979db1e8b2920224e68f9905f938d
+
+build:
+  noarch: python
+  number: 0
+  script: ${{ PYTHON }} -m pip install . -vv --no-deps --no-build-isolation
+
+requirements:
+  host:
+    - python ${{ python_min }}.*
+    - pip
+    - setuptools >=77
+  run:
+    - python >=${{ python_min }}
+    - numpy >=1.24
+    - scipy >=1.10
+    - pytorch >=2.1
+    - numba >=0.59
+
+tests:
+  - python:
+      imports:
+        - meridian
+      pip_check: true
+      python_version: ${{ python_min }}.*
+  - script:
+      - python -c "import numpy as np; from meridian import MERIDIAN; x = np.random.default_rng(0).normal(size=(400, 8)).astype('float32'); m = MERIDIAN(device='cpu', n_epochs=40).fit(x); assert m.embedding_.shape == (400, 2); assert np.isfinite(m.transform(x[:16])).all()"
+    requirements:
+      run:
+        - python ${{ python_min }}.*
+
+about:
+  homepage: https://github.com/openevidence/meridian
+  repository: https://github.com/openevidence/meridian
+  summary: Multi-scale particle-mesh manifold embedding with a frozen, zero-drift query map
+  description: |
+    MERIDIAN embeds high-dimensional data in two, three, or higher dimensions with a particle-mesh
+    solver that keeps local neighbourhoods and global geometry, runs on CPU or
+    CUDA, and places new points on a fitted map without moving it.
+  license: MIT
+  license_file: LICENSE
+
+extra:
+  recipe-maintainers:
+    - atarashansky

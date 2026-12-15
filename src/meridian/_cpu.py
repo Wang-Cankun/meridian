@@ -355,22 +355,6 @@ def pressure(y, assignment, masses, heat, attraction, repulsion):
 
 
 @njit(cache=True, fastmath=True)
-def _positive_distances(y):
-    """One entry per unordered pair. Equal positions don't set the scale."""
-    d2 = np.empty(len(y)*(len(y)-1)//2, dtype=np.float32)
-    count = 0
-    for i in range(len(y)):
-        for j in range(i):
-            dx = y[i, 0] - y[j, 0]
-            dy = y[i, 1] - y[j, 1]
-            val = dx*dx + dy*dy
-            if val > 0:
-                d2[count] = val
-                count += 1
-    return d2[:count]
-
-
-@njit(cache=True, fastmath=True)
 def _macro_force(y, target, weights, inv_r2):
     out = np.empty_like(y)
     one = np.float32(1)
@@ -390,21 +374,74 @@ def _macro_force(y, target, weights, inv_r2):
     return out
 
 
+@njit(cache=True, fastmath=True)
+def _pair_scale2(y, w, total, d2, vals, wts):
+    """Squared distance at the weighted median over pairs at positive distance.
+
+    ``w`` holds one weight per unordered pair (i, j < i), row by row; ``d2``, ``vals``
+    and ``wts`` are scratch of the same length. A weighted histogram brackets the median
+    and the pairs of the bracketing bin are sorted: the result is the exact median
+    element, in three linear passes and no full sort.
+    """
+    n = len(y)
+    k = 0
+    zero = 0.0
+    hi = 0.0
+    for i in range(n):
+        for j in range(i):
+            dx = y[i, 0] - y[j, 0]
+            dy = y[i, 1] - y[j, 1]
+            val = dx*dx + dy*dy
+            d2[k] = val
+            if val > hi:
+                hi = val
+            elif val <= 0:
+                zero += w[k]
+            k += 1
+    half = 0.5 * (total - zero)
+    if half <= 0 or hi <= 0:
+        return -1.0
+    bins = 2048
+    scale = bins / (hi * 1.000001)
+    hist = np.zeros(bins)
+    for k in range(len(d2)):
+        if d2[k] > 0:
+            hist[int(d2[k] * scale)] += w[k]
+    b = 0
+    acc = 0.0
+    while b < bins - 1 and acc + hist[b] < half:
+        acc += hist[b]
+        b += 1
+    count = 0
+    for k in range(len(d2)):
+        if d2[k] > 0 and int(d2[k] * scale) == b:
+            vals[count] = d2[k]
+            wts[count] = w[k]
+            count += 1
+    order = np.argsort(vals[:count])
+    for k in order:
+        acc += wts[k]
+        if acc >= half:
+            return vals[k]
+    return vals[order[-1]] if count else hi
+
+
 class MacroForce:
     """Cache the fixed factors of the Cauchy gradient during optimization."""
     def __init__(self, d_hat, weights):
         self.target = d_hat.numpy() ** 2
+        pair = weights.numpy().astype(np.float32)
+        low = np.tril_indices(len(pair), -1)
+        self.pair_weight = np.ascontiguousarray(pair[low] + pair.T[low])
+        self.pair_total = float(self.pair_weight.sum(dtype=np.float64))
+        self.scratch = np.empty((3, len(self.pair_weight)), dtype=np.float32)
         self.weights = (4.0 / max(float(weights.sum()), 1e-12)) * weights.numpy() / (1.0 + self.target)
 
     def __call__(self, positions):
         y = positions.numpy()
-        d2 = _positive_distances(y)
-        if len(d2):
-            m = (len(d2) - 1) // 2
-            d2.partition(m)
-            radius = max(float(np.sqrt(d2[m] + 1.e-12)), 1.e-4)
-        else:
-            radius = 1.0
+        scale2 = float(_pair_scale2(y, self.pair_weight, self.pair_total,
+                                    self.scratch[0], self.scratch[1], self.scratch[2]))
+        radius = max(float(np.sqrt(scale2 + 1.e-12)), 1.e-4) if scale2 > 0 else 1.0
         grad = _macro_force(y, self.target, self.weights, np.float32(1 / radius**2))
         return torch.from_numpy(grad), radius
 

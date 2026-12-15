@@ -16,18 +16,31 @@ from .primitives import (
     fft_cauchy_repulsion_2d,
 )
 from .geodesic import compute_developable_macro_metric
+from ._macro import macro_target, pair_scale
 from .ood import fit_ood_state, fit_open_space, place_queries_with_diagnostics
+from ._metrics import (
+    validate_metric,
+    preprocess_fit,
+    preprocess_transform,
+    parse_precomputed_fit,
+    parse_precomputed_query,
+)
 
 
 def _compute_barycenters(Y: torch.Tensor, lm_idx: torch.Tensor, B_vals: torch.Tensor, lm_mass: torch.Tensor) -> torch.Tensor:
     M0 = lm_mass.shape[0]
+    out_dim = Y.shape[1]
     dev = Y.device
-    Z_num = torch.zeros((M0, 2), device=dev, dtype=torch.float32)
+    Z_num = torch.zeros((M0, out_dim), device=dev, dtype=torch.float32)
     k_soft = lm_idx.shape[1]
     idx_flat = lm_idx.reshape(-1)
     w_flat = B_vals.reshape(-1)
-    Z_num[:, 0].scatter_add_(0, idx_flat, Y[:, 0:1].expand(-1, k_soft).reshape(-1) * w_flat)
-    Z_num[:, 1].scatter_add_(0, idx_flat, Y[:, 1:2].expand(-1, k_soft).reshape(-1) * w_flat)
+    if out_dim == 2:
+        Z_num[:, 0].scatter_add_(0, idx_flat, Y[:, 0:1].expand(-1, k_soft).reshape(-1) * w_flat)
+        Z_num[:, 1].scatter_add_(0, idx_flat, Y[:, 1:2].expand(-1, k_soft).reshape(-1) * w_flat)
+    else:
+        for c in range(out_dim):
+            Z_num[:, c].scatter_add_(0, idx_flat, Y[:, c:c + 1].expand(-1, k_soft).reshape(-1) * w_flat)
     return Z_num / torch.clamp(lm_mass.unsqueeze(1), min=1e-8)
 
 
@@ -44,13 +57,8 @@ def _macro_cauchy_grad(
         r2 = torch.clamp(z_norm.unsqueeze(1) + z_norm.unsqueeze(0) - 2.0 * (Z @ Z.T), min=0.0)
         r2.fill_diagonal_(0.0)
         r = torch.sqrt(r2 + 1e-12)
-        if M0 <= 512:
-            R0 = float(torch.median(r[r > 1e-6]).item()) if (r > 1e-6).any() else 1.0
-        else:
-            step = max(1, M0 // 256)
-            sub = r[::step, ::step]
-            R0 = float(torch.median(sub[sub > 1e-6]).item()) if (sub > 1e-6).any() else 1.0
-        R0 = max(R0, 1e-4)
+        step = 1 if M0 <= 512 else max(1, M0 // 256)
+        R0 = max(pair_scale(r[::step, ::step], W_base[::step, ::step], floor=1e-6), 1e-4)
 
         r_hat2 = r2 / (R0 * R0)
         d_hat2 = d_hat * d_hat
@@ -90,21 +98,34 @@ def _project_macro(z, force, mass_fraction):
     return force - dilation * centered
 
 
-def _intrinsic_dim_w2d(knn_dists: torch.Tensor) -> tuple[float, float]:
-    """MacKay-Ghahramani harmonic Levina-Bickel intrinsic dimension and smooth 2D weight."""
+def _intrinsic_dim_w2d(
+    knn_dists: torch.Tensor,
+    valid: torch.Tensor | None = None,
+    n_components: int = 2,
+) -> tuple[float, float]:
+    """MacKay-Ghahramani harmonic Levina-Bickel intrinsic dimension and smooth isometric weight."""
+    d_target = float(n_components)
     if knn_dists.shape[1] < 2:
-        return 2.0, 1.0
-    rk = knn_dists[:, -1:].clamp_min(1e-30)
-    ri = knn_dists[:, :-1]
-    # Exclude exact or near-exact duplicate neighbors so duplicate rows cannot bias d_lb downward
-    distinct = ri > (2e-3 * rk)
+        return d_target, 1.0
+    if valid is None:
+        rk = knn_dists[:, -1:].clamp_min(1e-30)
+        ri = knn_dists[:, :-1]
+        # Exclude exact or near-exact duplicate neighbors so duplicate rows cannot bias d_lb downward
+        distinct = ri > (2e-3 * rk)
+    else:
+        deg = valid.sum(dim=1)
+        last_col = (deg - 1).clamp_min(0)
+        rk = knn_dists.gather(1, last_col[:, None]).clamp_min(1e-30)
+        cols = torch.arange(knn_dists.shape[1] - 1, device=knn_dists.device)[None, :]
+        ri = knn_dists[:, :-1]
+        distinct = (cols < (deg - 1)[:, None]) & valid[:, :-1] & (ri > (2e-3 * rk))
     n_dist = distinct.sum(dim=1)
     log_r = torch.where(distinct, torch.log(torch.clamp(rk / ri.clamp_min(1e-30), min=1.0)), torch.zeros_like(ri))
     inv_m = log_r.sum(dim=1) / n_dist.clamp_min(1).to(log_r.dtype)
-    valid = (rk.squeeze(1) > 0.0) & (n_dist >= 2) & (inv_m > 1e-4)
-    d_lb = float(1.0 / inv_m[valid].mean().item()) if valid.any() else 2.0
-    w_2d = min(1.0, (2.0 / max(2.0, d_lb)) ** 2.5)
-    return d_lb, w_2d
+    ok = (rk.squeeze(1) > 0.0) & (n_dist >= 2) & (inv_m > 1e-4)
+    d_lb = float(1.0 / inv_m[ok].mean().item()) if ok.any() else d_target
+    w_iso = min(1.0, (d_target / max(d_target, d_lb)) ** 2.5)
+    return d_lb, w_iso
 
 
 def _heat_virial_operator(
@@ -172,8 +193,8 @@ def _extend_landmarks(x, centers, z, mass, ids, weights, blend, radius):
     return linear
 
 
-def _macro_force_function(d_hat, weights, loss_type):
-    if d_hat.device.type == "cpu" and loss_type == "cauchy_kl" and len(weights) <= 512:
+def _macro_force_function(d_hat, weights, loss_type, n_components: int = 2):
+    if n_components == 2 and d_hat.device.type == "cpu" and loss_type == "cauchy_kl" and len(weights) <= 512:
         from ._cpu import MacroForce
         return MacroForce(d_hat, weights)
     return lambda z: _macro_cauchy_grad(z, d_hat, weights, loss_type)
@@ -226,11 +247,12 @@ def _compute_patch_density_mass(
 
 
 class MERIDIAN:
-    """MERIDIAN v0.3: Multi-Scale Particle-Mesh Manifold Embedding."""
+    """MERIDIAN v0.4: Multi-Scale Particle-Mesh Manifold Embedding."""
 
     def __init__(
         self,
         n_neighbors: int = 15,
+        n_components: int = 2,
         n_macro: int | None = None,
         n_ivf: int = 1024,
         delta_res: float = 0.195,
@@ -246,10 +268,15 @@ class MERIDIAN:
         n_probe: int = 16,
         alpha_seed: float = 0.5,
         use_geodesic: bool = True,
+        metric: str = "euclidean",
+        compression: float = 0.0,
         seed: int = 42,
         device: str = "auto",
     ):
+        if not isinstance(n_components, int) or isinstance(n_components, bool) or n_components < 2:
+            raise ValueError(f"n_components must be an integer >= 2, got {n_components!r}")
         self.n_neighbors = n_neighbors
+        self.n_components = n_components
         self.n_macro = n_macro
         self.n_ivf = n_ivf
         self.delta_res = delta_res
@@ -265,14 +292,35 @@ class MERIDIAN:
         self.n_probe = n_probe
         self.alpha_seed = alpha_seed
         self.use_geodesic = use_geodesic
+        self.metric = validate_metric(metric)
+        if not 0.0 <= compression < 1.0:
+            raise ValueError(f"compression must lie in [0, 1), got {compression}")
+        self.compression = compression
         self.seed = seed
         self.device_str = device
 
-    def fit_transform(self, X: np.ndarray) -> np.ndarray:
+    def fit_transform(self, X) -> np.ndarray:
         self.fit(X)
         return self.embedding_.copy()
 
-    def fit(self, X: np.ndarray) -> "MERIDIAN":
+    def fit(self, X) -> "MERIDIAN":
+        from scipy import sparse
+
+        metric = validate_metric(getattr(self, "metric", "euclidean"))
+        self.metric = metric
+        if metric == "precomputed":
+            return self._fit_reference(X, atlas=False)
+        if sparse.issparse(X):
+            if X.ndim != 2:
+                raise ValueError(f"Expected 2D matrix (N, D), got shape {X.shape}")
+            N_in, D_in = X.shape
+            if N_in < 4:
+                raise ValueError(f"MERIDIAN requires at least 4 samples, got N={N_in}")
+            if D_in < 1:
+                raise ValueError("MERIDIAN requires at least one feature")
+            if N_in > 250_000:
+                raise ValueError("Megascale streaming (N > 250,000) requires a dense array or metric='precomputed'.")
+            return self._fit_reference(X, atlas=False)
         X_arr = np.asarray(X)
         if X_arr.ndim != 2:
             raise ValueError(f"Expected 2D array (N, D), got shape {X_arr.shape}")
@@ -288,101 +336,140 @@ class MERIDIAN:
         return self._fit_reference(X_arr, atlas=False)
 
     def _fit_reference(self, X_arr, *, atlas, population_size: int | None = None):
-        if not np.isfinite(X_arr).all():
-            raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
         self._is_atlas = atlas
-
+        out_dim = int(getattr(self, "n_components", 2))
+        metric = getattr(self, "metric", "euclidean")
         dev = get_device(self.device_str)
-        # Exact float64 centering + RMS scale normalization (translation & scale invariant)
-        x_mean = np.mean(X_arr, axis=0, dtype=np.float64)
-        X_c64 = X_arr.astype(np.float64) - x_mean[None, :]
-        x_scale = float(np.sqrt(np.mean(X_c64 * X_c64)))
-        if not np.isfinite(x_scale) or x_scale == 0.0:
-            x_scale = 1.0
-        self._x_mean = x_mean.astype(np.float64)
-        self._x_scale = x_scale
-        X_centered = (X_c64 / x_scale).astype(np.float32)
-        X_t = torch.as_tensor(X_centered, device=dev, dtype=torch.float32)
-        N, D = X_t.shape
-        k_eff = min(self.n_neighbors, max(1, N - 1))
-        self._k_eff = k_eff
+        knn_valid = None
 
-        if self.n_macro is None:
-            M_macro = min(384, max(48, int(round(1.5 * math.sqrt(N)))))
-        else:
-            M_macro = min(self.n_macro, max(8, N // 16))
-        M_macro = min(M_macro, max(4, N // 2))
+        if metric == "precomputed":
+            pre = parse_precomputed_fit(X_arr, self.n_neighbors, self.n_macro, self.alpha_seed, self.seed, dev)
+            N = pre["N"]
+            k_eff = pre["k_eff"]
+            M_macro = pre["M_macro"]
+            knn_idx = pre["knn_idx"]
+            knn_dists = pre["knn_dists"]
+            knn_valid = pre["knn_valid"]
+            macro_assign = pre["macro_assign"]
+            lm_idx = pre["lm_idx"]
+            B_vals = pre["B_vals"]
+            lm_mass = pre["lm_mass"]
+            D_macro = pre["D_macro"]
+            X_t = None
+            ivf_centroids = None
+            ivf_assign = None
+            macro_centroids = None
+            self._x_mean = None
+            self._x_scale = 1.0
+            self._k_eff = k_eff
+            self._n_probe_eff = self.n_probe
+            self._n_ref = N
+            self._D_macro_ref = D_macro.detach().cpu()
+            self._macro_assign_ref = macro_assign.detach().cpu()
 
-        M_ivf = min(self.n_ivf, max(4, N // 2))
-        # Probe at least sqrt(M) cells per CPU query. For the default index
-        # this retains 32 probes but no longer caps the codebook at 256 cells.
-        probes = max(self.n_probe, math.isqrt(M_ivf)) if dev.type == "cpu" else self.n_probe
-        n_probe_eff = min(probes, M_ivf)
-        self._n_probe_eff = n_probe_eff
+            _, sigma, p_dir = calibrate_local_affinities(knn_dists, valid=knn_valid)
+            edge_src, edge_dst, edge_w = symmetrize_knn_edges(knn_idx, p_dir, valid=knn_valid)
 
-        # 1. IVF k-NN + fuzzy local manifold affinities
-        ivf_centroids, ivf_assign, _ = density_tempered_seeding(
-            X_t, n_landmarks=M_ivf, alpha=self.alpha_seed, seed=self.seed, n_lloyd=2
-        )
-        knn_idx, knn_dists = ivf_exact_knn(
-            X_t, ivf_centroids, ivf_assign, k=k_eff, n_probe=n_probe_eff, exclude_self=True
-        )
-        _, sigma, p_dir = calibrate_local_affinities(knn_dists)
-        edge_src, edge_dst, edge_w = symmetrize_knn_edges(knn_idx, p_dir)
+            attraction = None
+            if dev.type == "cpu" and out_dim == 2:
+                from ._cpu import Attraction
+                attraction = Attraction(N, edge_src, edge_dst, edge_w)
 
-        attraction = None
-        if dev.type == "cpu":
-            from ._cpu import Attraction
-            attraction = Attraction(N, edge_src, edge_dst, edge_w)
+            d_lb, w_2d = _intrinsic_dim_w2d(knn_dists, valid=knn_valid, n_components=out_dim)
+            self.intrinsic_dim_ = float(d_lb)
 
-        d_lb, w_2d = _intrinsic_dim_w2d(knn_dists)
-        self.intrinsic_dim_ = float(d_lb)
-
-        # 2. Macro patches & soft barycenter weights
-        if M_ivf > M_macro * 1.2:
-            macro_centroids, _, _ = density_tempered_seeding(
-                ivf_centroids, n_landmarks=M_macro, alpha=self.alpha_seed, seed=self.seed + 5, n_lloyd=5
-            )
-            with torch.no_grad():
-                mc_norm = (macro_centroids * macro_centroids).sum(dim=1)
-                macro_assign = torch.empty(N, device=dev, dtype=torch.long)
-                bs = 65536 if dev.type == "cuda" else 8192
-                for i in range(0, N, bs):
-                    xb = X_t[i:i + bs]
-                    d2 = (xb * xb).sum(1, keepdim=True) + mc_norm.unsqueeze(0) - 2.0 * (xb @ macro_centroids.T)
-                    macro_assign[i:i + bs] = d2.argmin(dim=1)
-        else:
-            macro_centroids = ivf_centroids
-            macro_assign = ivf_assign
-            M_macro = M_ivf
-
-        lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(X_t, macro_centroids, k_soft=4)
-
-        # 3. Macro distances, with every flat-chartable component unrolled
-        alpha_pt = None
-        if self.use_geodesic:
-            D_macro, alpha_geo, geo_diag = compute_developable_macro_metric(
-                macro_centroids, macro_assign, knn_idx, lm_mass, X=X_t
-            )
-            if alpha_geo > 0.0:
-                # Per-point unrolling weight: each component decides on its own.
-                alpha_pt = (B_vals * geo_diag["alpha_patch"].to(dev)[lm_idx]).sum(dim=1)
-        else:
-            with torch.no_grad():
-                cn = (macro_centroids * macro_centroids).sum(dim=1)
-                D_macro = torch.sqrt(torch.clamp(cn.unsqueeze(1) + cn.unsqueeze(0) - 2.0 * (macro_centroids @ macro_centroids.T), min=0.0))
-                D_macro.fill_diagonal_(0.0)
+            alpha_pt = None
             alpha_geo = 0.0
             geo_diag = {"alpha_geo": 0.0, "components": []}
+        else:
+            X_centered, x_mean, x_scale = preprocess_fit(X_arr, metric)
+            self._x_mean = x_mean
+            self._x_scale = x_scale
+            X_t = torch.as_tensor(X_centered, device=dev, dtype=torch.float32)
+            N, D = X_t.shape
+            self._n_ref = N
+            self._D_macro_ref = None
+            self._macro_assign_ref = None
+            k_eff = min(self.n_neighbors, max(1, N - 1))
+            self._k_eff = k_eff
+
+            if self.n_macro is None:
+                M_macro = min(384, max(48, int(round(1.5 * math.sqrt(N)))))
+            else:
+                M_macro = min(self.n_macro, max(8, N // 16))
+            M_macro = min(M_macro, max(4, N // 2))
+
+            M_ivf = min(self.n_ivf, max(4, N // 2))
+            # Probe at least sqrt(M) cells per CPU query. For the default index
+            # this retains 32 probes but no longer caps the codebook at 256 cells.
+            probes = max(self.n_probe, math.isqrt(M_ivf)) if dev.type == "cpu" else self.n_probe
+            n_probe_eff = min(probes, M_ivf)
+            self._n_probe_eff = n_probe_eff
+
+            # 1. IVF k-NN + fuzzy local manifold affinities
+            ivf_centroids, ivf_assign, _ = density_tempered_seeding(
+                X_t, n_landmarks=M_ivf, alpha=self.alpha_seed, seed=self.seed, n_lloyd=2
+            )
+            knn_idx, knn_dists = ivf_exact_knn(
+                X_t, ivf_centroids, ivf_assign, k=k_eff, n_probe=n_probe_eff, exclude_self=True
+            )
+            _, sigma, p_dir = calibrate_local_affinities(knn_dists)
+            edge_src, edge_dst, edge_w = symmetrize_knn_edges(knn_idx, p_dir)
+
+            attraction = None
+            if dev.type == "cpu" and out_dim == 2:
+                from ._cpu import Attraction
+                attraction = Attraction(N, edge_src, edge_dst, edge_w)
+
+            d_lb, w_2d = _intrinsic_dim_w2d(knn_dists, n_components=out_dim)
+            self.intrinsic_dim_ = float(d_lb)
+
+            # 2. Macro patches & soft barycenter weights
+            if M_ivf > M_macro * 1.2:
+                macro_centroids, _, _ = density_tempered_seeding(
+                    ivf_centroids, n_landmarks=M_macro, alpha=self.alpha_seed, seed=self.seed + 5, n_lloyd=5
+                )
+                with torch.no_grad():
+                    mc_norm = (macro_centroids * macro_centroids).sum(dim=1)
+                    macro_assign = torch.empty(N, device=dev, dtype=torch.long)
+                    bs = 65536 if dev.type == "cuda" else 8192
+                    for i in range(0, N, bs):
+                        xb = X_t[i:i + bs]
+                        d2 = (xb * xb).sum(1, keepdim=True) + mc_norm.unsqueeze(0) - 2.0 * (xb @ macro_centroids.T)
+                        macro_assign[i:i + bs] = d2.argmin(dim=1)
+            else:
+                macro_centroids = ivf_centroids
+                macro_assign = ivf_assign
+                M_macro = M_ivf
+
+            lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(X_t, macro_centroids, k_soft=4)
+
+            # 3. Macro distances, with every flat-chartable component unrolled (2D only)
+            alpha_pt = None
+            if self.use_geodesic and out_dim == 2:
+                D_macro, alpha_geo, geo_diag = compute_developable_macro_metric(
+                    macro_centroids, macro_assign, knn_idx, lm_mass, X=X_t
+                )
+                if alpha_geo > 0.0:
+                    # Per-point unrolling weight: each component decides on its own.
+                    alpha_pt = (B_vals * geo_diag["alpha_patch"].to(dev)[lm_idx]).sum(dim=1)
+            else:
+                with torch.no_grad():
+                    cn = (macro_centroids * macro_centroids).sum(dim=1)
+                    D_macro = torch.sqrt(torch.clamp(cn.unsqueeze(1) + cn.unsqueeze(0) - 2.0 * (macro_centroids @ macro_centroids.T), min=0.0))
+                    D_macro.fill_diagonal_(0.0)
+                alpha_geo = 0.0
+                geo_diag = {"alpha_geo": 0.0, "components": []}
         self.alpha_geo_ = float(alpha_geo)
         self.geodesic_diag_ = geo_diag
 
-        dhat_pow = 1.0 + 0.30 * (1.0 - w_2d) * (1.0 - alpha_geo)
+        high_dim = (1.0 - w_2d) * (1.0 - alpha_geo)
         off = D_macro[D_macro > 1e-9]
         med_d_macro = float(torch.median(off).item()) if off.numel() > 0 else 1.0
-        d_hat = (D_macro / max(med_d_macro, 1e-6)) ** dhat_pow
         m_tilde = torch.clamp(lm_mass, min=1.0)
         m_tilde = m_tilde / torch.clamp(m_tilde.mean(), min=1e-12)
+        d_hat = macro_target(D_macro, m_tilde, 1.0 + 0.30 * high_dim, high_dim,
+                             1.0 - float(getattr(self, "compression", 0.0)))
         W_full = (m_tilde.unsqueeze(1) * m_tilde.unsqueeze(0)) * (1.0 - torch.eye(M_macro, device=dev, dtype=torch.float32))
 
         # 4. Smooth patch-diffused ambient-spread density masses (attenuated on 2D surfaces)
@@ -398,19 +485,31 @@ class MERIDIAN:
         obs_frac = float(N) / float(pop_n)
         lam_rms = 1.0 - obs_frac * (1.0 - w_2d)
 
-        # 5. Globally unique rank-2 Gram scaffold + primal/dual linear start (blended by alpha_geo)
+        # 5. Globally unique rank-d Gram scaffold + primal/dual linear start (blended by alpha_geo)
         R0_init = self.init_radius
-        Z0 = burer_monteiro_init(
-            D_macro, masses=lm_mass, init=self.init, seed=self.seed,
-            n_steps=160, target_radius=R0_init,
-        )
+        if out_dim == 2:
+            Z0 = burer_monteiro_init(
+                D_macro, masses=lm_mass, init=self.init, seed=self.seed,
+                n_steps=160, target_radius=R0_init,
+            )
+        else:
+            from ._nd import burer_monteiro_init_nd, fft_cauchy_repulsion_3d, rff_cauchy_repulsion_nd
+            Z0 = burer_monteiro_init_nd(
+                D_macro, out_dim, masses=lm_mass, init=self.init, seed=self.seed,
+                n_steps=160, target_radius=R0_init,
+            )
         R0 = R0_init
 
         # 6. Particle-mesh optimization (both-phase 1/r core, whole-Phase-B ramp, heat-kernel virial)
         with torch.no_grad():
-            Y = _extend_landmarks(X_t, macro_centroids, Z0, lm_mass, lm_idx, B_vals, alpha_pt, R0_init)
+            if X_t is None:
+                Y = (B_vals.unsqueeze(2) * Z0[lm_idx]).sum(dim=1)
+                Y = Y - Y.mean(dim=0, keepdim=True)
+                Y = Y * (R0_init / Y.square().sum(1).mean().sqrt().clamp_min(1e-12))
+            else:
+                Y = _extend_landmarks(X_t, macro_centroids, Z0, lm_mass, lm_idx, B_vals, alpha_pt, R0_init)
             gen_cpu = torch.Generator(device="cpu").manual_seed(self.seed + 17)
-            Y = Y + torch.randn((N, 2), generator=gen_cpu, dtype=torch.float32).to(dev) * (0.01 * R0_init)
+            Y = Y + torch.randn((N, out_dim), generator=gen_cpu, dtype=torch.float32).to(dev) * (0.01 * R0_init)
 
             P_sum = float(torch.clamp(edge_w.sum(), min=1e-6).item())
             att_norm = 4.0 * N / P_sum
@@ -423,14 +522,21 @@ class MERIDIAN:
             n_ramp = max(1, self.n_epochs - exag_end)
             lr_phaseA = max(0.18, 0.08 * R0_init)
             delta_eff = float(self.delta_res) * (1.0 + 0.41 * w_2d)
-            rms_target = max(6.0, delta_eff * math.sqrt(float(N) / math.pi))
+            if out_dim == 2:
+                rms_target = max(6.0, delta_eff * math.sqrt(float(N) / math.pi))
+            elif out_dim == 3:
+                rms_target = max(6.0, 2.0 * delta_eff * (float(N) ** (1.0 / 3.0)))
+            else:
+                rms_target = max(6.0, 2.0 * math.sqrt(float(out_dim)) * (float(N) ** (1.0 / float(out_dim))))
             beta_dyn = 0.25
             beta_cap = 0.65
-            macro_force = _macro_force_function(d_hat, W_full, self.macro_loss)
+            macro_force = _macro_force_function(d_hat, W_full, self.macro_loss, n_components=out_dim)
             landmarks = None
-            if dev.type == "cpu":
+            use_cpu_2d = dev.type == "cpu" and out_dim == 2
+            if use_cpu_2d:
                 from ._cpu import Landmarks, adam_step, pressure
                 landmarks = Landmarks(lm_idx, B_vals, lm_mass)
+            grid_3d = min(int(self.grid_size), 96 if dev.type == "cuda" else 64)
 
             for epoch in range(1, self.n_epochs + 1):
                 phase_b = epoch > exag_end
@@ -472,11 +578,21 @@ class MERIDIAN:
                     grad_att = torch.zeros_like(Y)
                     grad_att.index_add_(0, edge_src, f_e)
 
-                # (b) Both-phase mesh-spacing 1/r core Particle-Mesh Repulsion
-                grad_rep_raw, _ = fft_cauchy_repulsion_2d(
-                    Y, grid_size=self.grid_size, beta_rep=b_use, return_grid=False,
-                    mass_pt=m_use, core=self.core, step_size=lr,
-                )
+                # (b) Both-phase mesh-spacing 1/r core Particle-Mesh (2D/3D) or Stratified ORF (d>3) Repulsion
+                if out_dim == 2:
+                    grad_rep_raw, _ = fft_cauchy_repulsion_2d(
+                        Y, grid_size=self.grid_size, beta_rep=b_use, return_grid=False,
+                        mass_pt=m_use, core=self.core, step_size=lr,
+                    )
+                elif out_dim == 3:
+                    grad_rep_raw, _ = fft_cauchy_repulsion_3d(
+                        Y, grid_size=grid_3d, beta_rep=b_use, return_grid=False,
+                        mass_pt=m_use, core=self.core, step_size=lr,
+                    )
+                else:
+                    grad_rep_raw, _ = rff_cauchy_repulsion_nd(
+                        Y, beta_rep=b_use, mass_pt=m_use, seed=self.seed, epoch=epoch,
+                    )
                 grad_rep = grad_rep_raw * float(N)
 
                 # (c) Live Empirical Barycenter Macro Coupling
@@ -494,13 +610,13 @@ class MERIDIAN:
                 # Synchronized mass-conserving heat-kernel virial BEFORE coordinate update
                 vir_scale = 0.0
                 if phase_b:
-                    if dev.type == "cpu":
+                    if use_cpu_2d:
                         vir_heat, vir_rms = pressure(
                             Y, macro_assign, hard_mass, H_vir, grad_att, grad_rep,
                         )
                     else:
                         g_local = grad_att + grad_rep
-                        Z_hard = Y.new_zeros(M_macro, 2).index_add_(0, macro_assign, Y) / hard_mass.unsqueeze(1)
+                        Z_hard = Y.new_zeros(M_macro, out_dim).index_add_(0, macro_assign, Y) / hard_mass.unsqueeze(1)
                         Y_rel = Y - (H_vir @ Z_hard)[macro_assign]
                         local_norm = torch.norm(g_local, dim=1)
                         f_diff = grad_att - grad_rep
@@ -514,7 +630,7 @@ class MERIDIAN:
                     beta_dyn = max(0.005, min(beta_cap, beta_dyn * math.exp(0.12 * vir_beta)))
 
                 g_tot = grad_att + grad_rep + (mac_mult * self.gamma_macro) * grad_mac
-                if dev.type == "cpu":
+                if use_cpu_2d:
                     adam_step(Y, g_tot, m1, v1, b1, b2, t_phase, lr, step_cap, eps)
                 else:
                     gn = torch.norm(g_tot, dim=1, keepdim=True)
@@ -535,13 +651,22 @@ class MERIDIAN:
                     Y = Y * ((rms_target / rms_now) ** (1.0 / k_left))
                 Y = Y - Y.mean(dim=0, keepdim=True)
 
-            # Finalize frozen reference state & 2D repulsive potential grid
+            # Finalize frozen reference state & repulsive potential grid (2D/3D)
             Z_final = _compute_barycenters(Y, lm_idx, B_vals, lm_mass)
-            _, _, grid_state = fft_cauchy_repulsion_2d(
-                Y, grid_size=self.grid_size, beta_rep=beta_dyn, return_grid=True,
-                mass_pt=mass_pt if alpha_dens_eff > 1e-6 else None,
-                core=self.core,
-            )
+            if out_dim == 2:
+                _, _, grid_state = fft_cauchy_repulsion_2d(
+                    Y, grid_size=self.grid_size, beta_rep=beta_dyn, return_grid=True,
+                    mass_pt=mass_pt if alpha_dens_eff > 1e-6 else None,
+                    core=self.core,
+                )
+            elif out_dim == 3:
+                _, _, grid_state = fft_cauchy_repulsion_3d(
+                    Y, grid_size=grid_3d, beta_rep=beta_dyn, return_grid=True,
+                    mass_pt=mass_pt if alpha_dens_eff > 1e-6 else None,
+                    core=self.core,
+                )
+            else:
+                grid_state = {"dim": out_dim}
             zn = (Z_final * Z_final).sum(dim=1)
             zd = torch.sqrt(torch.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_final @ Z_final.T), min=0.0))
             R0_final = float(torch.median(zd[zd > 1e-6]).item()) if (zd > 1e-6).any() else R0
@@ -555,18 +680,18 @@ class MERIDIAN:
             links, knn_idx, knn_dists = fit_routes(
                 X_t, ivf_centroids, ivf_assign, knn_idx, n_probe_eff)
             self._list_links = links.cpu()
-        self._ood_state = fit_ood_state(knn_idx, knn_dists)
+        self._ood_state = fit_ood_state(knn_idx, knn_dists, valid=knn_valid)
         self._shift_ref = fit_open_space(Y, macro_assign, M_macro).detach().cpu()
         self._patch_size = N / M_macro
         self._stream_max = None
 
         self.beta_eq_ = float(beta_dyn)
         self.embedding_ = Y.detach().cpu().numpy().astype(np.float32)
-        self._X_ref = X_t.detach().cpu()
+        self._X_ref = X_t.detach().cpu() if X_t is not None else None
         self._Y_ref = Y.detach().cpu()
-        self._ivf_centroids = ivf_centroids.detach().cpu()
-        self._ivf_assign = ivf_assign.detach().cpu()
-        self._macro_centroids = macro_centroids.detach().cpu()
+        self._ivf_centroids = ivf_centroids.detach().cpu() if ivf_centroids is not None else None
+        self._ivf_assign = ivf_assign.detach().cpu() if ivf_assign is not None else None
+        self._macro_centroids = macro_centroids.detach().cpu() if macro_centroids is not None else None
         self._Z_ref = Z_final.detach().cpu()
         self._sigma_ref = sigma.detach().cpu()
         self._m_tilde = m_tilde.detach().cpu()
@@ -588,12 +713,14 @@ class MERIDIAN:
         }
         self._dev_cache = {
             "dev": dev,
-            "X_ref": self._X_ref.to(dev),
+            "X_ref": self._X_ref.to(dev) if self._X_ref is not None else None,
             "Y_ref": self._Y_ref.to(dev),
-            "ivf_c": self._ivf_centroids.to(dev),
-            "ivf_a": self._ivf_assign.to(dev),
+            "ivf_c": self._ivf_centroids.to(dev) if self._ivf_centroids is not None else None,
+            "ivf_a": self._ivf_assign.to(dev) if self._ivf_assign is not None else None,
             "list_links": self._list_links.to(dev) if getattr(self, "_list_links", None) is not None else None,
-            "mac_c": self._macro_centroids.to(dev),
+            "mac_c": self._macro_centroids.to(dev) if self._macro_centroids is not None else None,
+            "D_macro": self._D_macro_ref.to(dev) if getattr(self, "_D_macro_ref", None) is not None else None,
+            "macro_assign": self._macro_assign_ref.to(dev) if getattr(self, "_macro_assign_ref", None) is not None else None,
             "Z_ref": self._Z_ref.to(dev),
             "sigma_ref": self._sigma_ref.to(dev),
             "shift_ref": self._shift_ref.to(dev),
@@ -601,6 +728,8 @@ class MERIDIAN:
             "m_tilde": self._m_tilde.to(dev),
             "grid_state": {k: (v.to(dev) if isinstance(v, torch.Tensor) else v) for k, v in self._grid_state.items()},
             "ood_state": ood_dev,
+            "atlas_sharp": bool(getattr(self, "_atlas_sharp", False)),
+            "beta_eq": float(getattr(self, "beta_eq_", 0.25)),
         }
         if getattr(self, "_stream_max", None) is not None:
             self._dev_cache["stream_max"] = torch.tensor(self._stream_max, device=dev)
@@ -609,34 +738,60 @@ class MERIDIAN:
 
     def transform_with_diagnostics(
         self,
-        X_new: np.ndarray,
+        X_new,
         n_newton: int = 10,
         compute_ift: bool = True,
         return_diagnostics: bool = True,
         chunk_size: int = 4096,
     ) -> dict[str, np.ndarray]:
         """Zero-drift online projection, calibrated novelty and open-space placement of unsupported rows."""
-        X_arr = np.asarray(X_new)
-        if X_arr.ndim != 2:
-            raise ValueError(f"Expected 2D array (M, D), got shape {X_arr.shape}")
-        if X_arr.shape[1] != self._X_ref.shape[1]:
-            raise ValueError(f"Expected {self._X_ref.shape[1]} features, got {X_arr.shape[1]}")
+        from scipy import sparse
+
         if n_newton < 0 or chunk_size < 1:
             raise ValueError("Expected nonnegative n_newton and positive chunk_size")
-        if getattr(self, "_is_atlas", False):
-            from .megascale import project_atlas
-            return project_atlas(self, X_arr, n_newton=n_newton, compute_ift=compute_ift, diagnostics=return_diagnostics)
-        if not np.isfinite(X_arr).all():
-            raise ValueError("Input X_new contains NaN or Inf values.")
+        metric = getattr(self, "metric", "euclidean")
         dev = get_device(self.device_str)
+        if metric == "precomputed":
+            st = self._get_dev_state(dev)
+            n_ref = int(getattr(self, "_n_ref", len(self._Y_ref)))
+            k = getattr(self, "_k_eff", min(self.n_neighbors, n_ref))
+            q_idx, q_dists, q_valid = parse_precomputed_query(X_new, n_ref, k, dev)
+            out = self._place_neighbors(None, q_idx, q_dists, st, n_newton, compute_ift,
+                                        return_diagnostics, chunk_size=chunk_size, q_valid=q_valid)
+            return {name: value.cpu().numpy() for name, value in out.items()}
+
+        if sparse.issparse(X_new):
+            if X_new.ndim != 2:
+                raise ValueError(f"Expected 2D matrix (M, D), got shape {X_new.shape}")
+            if X_new.shape[1] != self._X_ref.shape[1]:
+                raise ValueError(f"Expected {self._X_ref.shape[1]} features, got {X_new.shape[1]}")
+            if getattr(self, "_is_atlas", False):
+                from .megascale import project_atlas
+                return project_atlas(self, X_new, n_newton=n_newton, compute_ift=compute_ift, diagnostics=return_diagnostics)
+            X_in = X_new
+        else:
+            X_arr = np.asarray(X_new)
+            if X_arr.ndim != 2:
+                raise ValueError(f"Expected 2D array (M, D), got shape {X_arr.shape}")
+            if X_arr.shape[1] != self._X_ref.shape[1]:
+                raise ValueError(f"Expected {self._X_ref.shape[1]} features, got {X_arr.shape[1]}")
+            if getattr(self, "_is_atlas", False):
+                from .megascale import project_atlas
+                return project_atlas(self, X_arr, n_newton=n_newton, compute_ift=compute_ift, diagnostics=return_diagnostics)
+            X_in = X_arr
+
         st = self._get_dev_state(dev)
         x_mean = getattr(self, "_x_mean", None)
         x_scale = float(getattr(self, "_x_scale", 1.0))
-        if x_mean is not None:
-            X_arr = ((X_arr.astype(np.float64) - x_mean[None, :]) / (x_scale if x_scale > 0.0 else 1.0)).astype(np.float32)
-        else:
-            X_arr = (X_arr.astype(np.float64) / (x_scale if x_scale > 0.0 else 1.0)).astype(np.float32)
-        X_q = torch.as_tensor(X_arr, device=dev, dtype=torch.float32)
+        X_proc = preprocess_transform(X_in, metric, x_mean, x_scale)
+        X_q = torch.as_tensor(X_proc, device=dev, dtype=torch.float32)
+        if len(X_q) == 0:
+            k = getattr(self, "_k_eff", min(self.n_neighbors, st["X_ref"].shape[0]))
+            empty_idx = torch.empty((0, k), device=dev, dtype=torch.long)
+            empty_d = torch.empty((0, k), device=dev, dtype=torch.float32)
+            out = self._place_neighbors(X_q, empty_idx, empty_d, st, n_newton, compute_ift,
+                                        return_diagnostics, chunk_size=chunk_size)
+            return {name: value.cpu().numpy() for name, value in out.items()}
         k = getattr(self, "_k_eff", min(self.n_neighbors, st["X_ref"].shape[0]))
         n_probe_eff = getattr(self, "_n_probe_eff", self.n_probe)
 
@@ -649,7 +804,7 @@ class MERIDIAN:
         return {name: value.cpu().numpy() for name, value in out.items()}
 
     def _place_neighbors(self, X_q, q_idx, q_dists, st, n_newton, compute_ift,
-                         diagnostics, chunk_size=65536):
+                         diagnostics, chunk_size=65536, q_valid=None):
         return place_queries_with_diagnostics(
             X_q=X_q,
             q_idx=q_idx,
@@ -662,9 +817,34 @@ class MERIDIAN:
             compute_ift=compute_ift,
             return_diagnostics=diagnostics,
             chunk_size=chunk_size,
+            q_valid=q_valid,
         )
 
-    def transform(self, X_new: np.ndarray) -> np.ndarray:
+    def partial_fit(
+        self,
+        X_new,
+        *,
+        freeze_reference: bool = True,
+        n_update_epochs: int | None = None,
+        atlas_size: int = 200_000,
+    ) -> "MERIDIAN":
+        """Incrementally stream/append a new batch into the atlas.
+
+        With ``freeze_reference=True`` (default), existing coordinates stay bit-for-bit
+        unchanged (zero reference drift) while the living search index, novelty calibration,
+        and open-space layout absorb the new batch. With ``freeze_reference=False``, old and
+        new points undergo warm-started Phase-B relaxation preserving global orientation.
+        """
+        from ._incremental import partial_fit_meridian
+        return partial_fit_meridian(
+            self,
+            X_new,
+            freeze_reference=freeze_reference,
+            n_update_epochs=n_update_epochs,
+            atlas_size=atlas_size,
+        )
+
+    def transform(self, X_new) -> np.ndarray:
         return self.transform_with_diagnostics(X_new, compute_ift=False, return_diagnostics=False)["Y"]
 
     def save(self, path: str) -> None:

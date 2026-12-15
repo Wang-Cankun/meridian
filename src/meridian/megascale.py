@@ -17,29 +17,39 @@ from ._atlas import AtlasIndex
 from .primitives import density_tempered_seeding, get_device
 
 
-def _choose_atlas(x, size, device, seed):
-    """A density-tempered sample without replacement, not a coverage guarantee."""
+def _choose_atlas_with_indices(x, size, device, seed, metric="euclidean"):
+    """A density-tempered sample without replacement and its row indices in x."""
     if len(x) <= size:
-        return x
+        return x, np.arange(len(x), dtype=np.int64)
     rng = np.random.default_rng(seed)
     if len(x) > 1_500_000:
-        ids = rng.choice(len(x), 1_500_000, replace=False)
-        x = x[np.sort(ids)]
-    if not np.isfinite(x).all():
+        ids = np.sort(rng.choice(len(x), 1_500_000, replace=False))
+        x_sub = x[ids]
+    else:
+        ids = None
+        x_sub = x
+    if not np.isfinite(x_sub).all():
         raise ValueError("Input X contains NaN or Inf values.")
-    u = x - x.mean(0, dtype=np.float64)
-    u /= np.sqrt(np.mean(u * u)) or 1.0
+    from ._metrics import preprocess_fit
+    u, _, _ = preprocess_fit(x_sub, metric)
     points = torch.as_tensor(u, device=device, dtype=torch.float32)
     # A square-root codebook balances centers and points per cell. Each
     # point's exponential clock runs at the inverse square root of its cell's
     # population. Selecting the first 'size' arrivals weights a cell as sqrt(n)
     # before depletion; there are no minimum quotas or truncation/fill steps.
     _, cells, _ = density_tempered_seeding(
-        points, math.isqrt(len(x)), seed=seed, n_lloyd=2, subsample_cap=65536,
+        points, math.isqrt(len(x_sub)), seed=seed, n_lloyd=2, subsample_cap=65536,
     )
     cells = cells.cpu().numpy()
-    times = rng.standard_exponential(len(x)) * np.sqrt(np.bincount(cells)[cells])
-    return x[np.argpartition(times, size - 1)[:size]]
+    times = rng.standard_exponential(len(x_sub)) * np.sqrt(np.bincount(cells)[cells])
+    pick = np.argpartition(times, size - 1)[:size]
+    orig_idx = pick if ids is None else ids[pick]
+    return x_sub[pick], orig_idx.astype(np.int64, copy=False)
+
+
+def _choose_atlas(x, size, device, seed, metric="euclidean"):
+    """A density-tempered sample without replacement, not a coverage guarantee."""
+    return _choose_atlas_with_indices(x, size, device, seed, metric=metric)[0]
 
 
 @torch.no_grad()
@@ -51,7 +61,8 @@ def project_atlas(model, x, *, n_newton=10, compute_ift=False, diagnostics=True,
     d = state["X_ref"].shape[1]
     if x.ndim != 2 or x.shape[1] != d:
         raise ValueError(f"Expected 2D input with {d} features, got {x.shape}")
-    mean = torch.as_tensor(model._x_mean, device=dev, dtype=torch.float64)
+    metric = getattr(model, "metric", "euclidean")
+    mean = torch.as_tensor(model._x_mean, device=dev, dtype=torch.float64) if model._x_mean is not None else None
     k = model._k_eff
     index = state.get("atlas_index")
     if index is None:
@@ -69,14 +80,18 @@ def project_atlas(model, x, *, n_newton=10, compute_ift=False, diagnostics=True,
         keys.extend(["novelty", "in_dist_support", "distortion_kl"])
         if compute_ift:
             keys.extend(["crowding_anisotropy", "jacobian_norm"])
-    result = {key: np.empty((len(x), 2) if key == "Y" else len(x), dtype=np.float32)
+    from scipy import sparse as _sp
+    is_sp = _sp.issparse(x)
+    x_src = x.tocsr() if is_sp and not _sp.isspmatrix_csr(x) else x
+    n_rows = int(x_src.shape[0])
+    out_dim = int(state["Y_ref"].shape[1])
+    result = {key: np.empty((n_rows, out_dim) if key == "Y" else n_rows, dtype=np.float32)
               for key in keys}
-    for start in range(0, len(x), chunk):
-        part = np.ascontiguousarray(x[start:start + chunk])
-        q = torch.as_tensor(part, device=dev)
-        q = ((q.double() - mean) / model._x_scale).float()
-        if not torch.isfinite(q).all():
-            raise ValueError("Input contains NaN, Inf or values outside the normalized range.")
+    for start in range(0, n_rows, chunk):
+        from ._metrics import normalize_chunk_torch
+        part_raw = x_src[start:start + chunk]
+        part = np.ascontiguousarray(part_raw.toarray() if is_sp else part_raw)
+        q = normalize_chunk_torch(torch.as_tensor(part, device=dev), metric, mean, model._x_scale)
         ids, dist = index(q)
         for i in range(0, len(q), inner):
             local = slice(i, i + inner)
@@ -101,11 +116,13 @@ def fit_meridian_megascale(model, X_np: np.ndarray, atlas_size: int = 200_000,
         raise ValueError("Expected nonnegative n_polish_epochs and positive chunk_size")
     dev = get_device(model.device_str)
     times = [time.perf_counter()]
-    sample = _choose_atlas(X_np, atlas_size, dev, model.seed)
+    metric = getattr(model, "metric", "euclidean")
+    sample, atlas_idx = _choose_atlas_with_indices(X_np, atlas_size, dev, model.seed, metric=metric)
     times.append(time.perf_counter())
     # Fit a separate instance so a failed streaming pass cannot leave a
     # partially fitted estimator or references to a stale device cache.
     atlas = copy.copy(model)._fit_reference(sample, atlas=True, population_size=len(X_np))
+    atlas._atlas_sharp = True
     del sample
     times.append(time.perf_counter())
     # The rows streamed through the atlas are the fitted rows. None is treated as novel
@@ -117,8 +134,13 @@ def fit_meridian_megascale(model, X_np: np.ndarray, atlas_size: int = 200_000,
     # Release its device mirror before allocating the stable-sort workspace.
     atlas._dev_cache = None
     times.append(time.perf_counter())
-    if n_polish_epochs:
-        y = refine(X_np, y, atlas._k_eff, n_polish_epochs, dev, atlas._x_mean, atlas._x_scale)
+    if n_polish_epochs and y.shape[1] <= 3:
+        y = refine(X_np, y, atlas._k_eff, n_polish_epochs, dev, atlas._x_mean, atlas._x_scale, metric=metric)
+        # Synchronize the frozen atlas coordinates with the post-refinement local
+        # chart frame so transform() queries inherit refined fine-scale geometry
+        # while keeping the discrete open-space rays (_shift_ref) consistent with y_proj.
+        atlas._Y_ref = torch.from_numpy(y[atlas_idx].copy())
+        atlas._dev_cache = None
     times.append(time.perf_counter())
     if verbose:
         print("MERIDIAN (s):", dict(zip(("sampling", "atlas", "projection", "charts"),

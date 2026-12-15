@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://pypi.org/project/meridian-embed/)
 
-**MERIDIAN** is a PyTorch + Numba manifold embedding algorithm designed to balance **local neighborhood fidelity** with **long-range global geometry**, unroll **general coiled 2D surfaces**, run **faster than both default and opt-in Adam `umap-learn` on multi-core CPUs**, support **zero-drift online `transform()`**, and scale on a single GPU to **100M+ points in ~32–39 seconds**.
+**MERIDIAN** is a PyTorch + Numba manifold embedding algorithm designed to balance **local neighborhood fidelity** with **long-range global geometry** in **2D, 3D, or arbitrary dimensions**, support **Euclidean, cosine, correlation, precomputed sparse graphs, and `AnnData`**, run **faster than both default and opt-in Adam `umap-learn` on multi-core CPUs**, provide **zero-drift online `transform()` and incremental `partial_fit()`**, and scale on a single GPU to **100M+ points in ~30 seconds**.
 
 ```bash
 pip install meridian-embed
@@ -13,41 +13,38 @@ pip install meridian-embed
 
 ## Benchmarks at a Glance
 
-One single default `MERIDIAN()` configuration evaluated across **12 public benchmarks** (8 primary + 4 held-out) and 100M-point synthetic stress tests — jump to the [full benchmark tables ↓](#benchmarks):
+One single default `MERIDIAN()` evaluated across **12 public benchmarks** (8 primary + 4 held-out), native **3D** benchmarks, cosine metrics, and 100M-point scaling — jump to the [full benchmark tables ↓](#benchmarks):
 
-| Metric | MERIDIAN v0.3.0 | `umap-learn 0.6.0` | Takeaway |
+| Metric | MERIDIAN v0.4.0 | `umap-learn 0.6.0` | Takeaway |
 |---|---:|---:|---|
-| **Local 15-NN Recall** (12 public sets) | **0.39** mean | 0.30 mean | **Wins 12 / 12** benchmarks |
-| **Global Distance Rank `r`** (11 non-roll sets) | **0.74** mean | 0.46 mean | **Wins 11 / 11** (+0.28 mean lift) |
-| **8-Core CPU Fit Time** (Mammoth / Immune / MNIST) | **1.50 / 2.14 / 3.11 s** | 3.42 / 5.59 / 8.71 s | **2.3–2.8× faster** vs default · **1.5–2.1×** vs Adam (`30/30` wins) |
-| **8-Start Random-Init Stability** (median `R²`) | **0.94–1.00** (mean **0.98**) | 0.03–0.51 (mean 0.15) | Consistent global layout from random starts |
-| **Coiled 2D Surface Unrolling** (50-case battery) | **49 / 50** pass (`t ≥ 0.99`) | Fails roll/hole/noise | Tall ×3, short /4, holed, noisy, roll + blobs (`0` false positives on 24 controls) |
-| **100M × 48 Single-GPU Fit** (1× H100) | **31.8–38.5 s** (`4.82 GB` alloc) | OOM without subsampling | **0 / 100M** rows >5% replay · **0.0** reference drift |
+| **2D Local 15-NN Recall** (12 public sets) | **0.39** mean | 0.30 mean | **Wins 12 / 12** benchmarks |
+| **2D Global Distance Rank `r`** (11 non-roll sets) | **0.74** mean | 0.46 mean | **Wins 11 / 11** (+0.28 mean lift) |
+| **Native 3D Global Shape (`n_components=3`)** | **8 / 8** wins | 0 / 8 | Mammoth `R² = 0.95` vs `0.45` · Swiss `R² = 0.99` vs `0.47` |
+| **Cosine Metric (`metric="cosine"`, 6 sets)** | **18 / 18** wins | 0 / 18 | Recall, 100-NN recall & global cosine `r` (up to `50×` faster on GPU) |
+| **8-Core CPU Fit Time** (Mammoth / Immune / MNIST) | **1.17–1.48 / 1.69–2.31 / 2.61–3.23 s** | 3.05 / 5.31 / 8.28 s | **2.1–3.4× faster** vs default · **1.6–2.3×** vs Adam (`30/30` wins) |
+| **100M × 48 Single-GPU Fit** (1× H100) | **29.8 s** (`4.82 GB` alloc) | OOM without subsampling | **`4.2×` sharper OOS `transform()`** · **6.8 ms / 10k queries** · **0 / 100M** >5% replay |
 
-![MERIDIAN v0.3.0 vs UMAP and PaCMAP](https://raw.githubusercontent.com/openevidence/meridian/main/docs/meridian-fig1-gallery.png)
+![MERIDIAN 2D gallery vs UMAP and PaCMAP](https://raw.githubusercontent.com/openevidence/meridian/main/docs/meridian-fig1-gallery.png)
+
+![MERIDIAN native 3D benchmarks vs UMAP 3D](https://raw.githubusercontent.com/openevidence/meridian/main/docs/meridian-fig3-3d-benchmarks.png)
 
 ![CPU speed, unrolling battery, random-start stability, online novelty, and 100M scaling](https://raw.githubusercontent.com/openevidence/meridian/main/docs/meridian-fig2-cpu-stability-scale.png)
 
-## What Is New in v0.3.0
+## What Is New in v0.4.0
 
-1. **Intrinsic-Dimension Scaling, Singularity-Free Macro Equilibrium & Heat-Kernel Virial (`meridian.py`):**
-   - Continuous Levina–Bickel 2D weight `w_2d` (estimated from distinct non-duplicate 15-NN distances) adapts map resolution (`delta_eff = 0.195 * (1 + 0.41 * w_2d)`), high-D macro contrast, and density-mass attenuation smoothly—lifting `Mammoth` to `R15 = 0.772 / Pur = 0.967` (beating UMAP's `0.716 / 0.966`) while keeping `MNIST` unbroken (`1.0` piece/digit) and `Fashion-MNIST` at `1.5` pieces/class.
-   - Replacing the singular macro denominator `0.02 → 0.25` with exact post-clamp mass-orthogonal radial projection (`_project_macro`) and a mass-conserving graph heat-kernel virial (`_heat_virial_operator`, replacing `_component_projector`) lifts `MNIST` silhouette `0.457 → 0.531` (CPU `0.550`), raises `Immune` recall `0.145 → 0.173` and cuts `Immune`/`Hydra` pieces to `3.4`/`1.8` (beating UMAP's `3.6`/`1.9`), keeps radial `max/q99 ≤ 1.12` across all 8 primary benchmarks, and eliminates spiky radial filaments on large imbalanced multi-density atlases (narrow ridges `25.9% → 0.94%` on 2M branching stress).
-2. **Per-Component Local-Chart Geodesic Unrolling (`geodesic.py`):**
-   - Each connected component of the mutual-$k$-NN patch graph independently fits a flat 2D chart to local ($\le 3$-hop) geodesics and accepts it via a self-calibrated flat-world residual test (with a diffusion-denoised retry for noisy sheets).
-   - Unrolls **standard** (`t`-Spearman `0.9999`), **tall ×3** (`0.9993`), **short /4** (`0.9962–0.9998`), **holed** (`0.9995`), **small `N = 3000`** (`0.9994`), **noise 1.0** (`0.9974`), **50-D**, **S-curve**, and **multi-component roll + Gaussian blobs** (`0.992–0.9999`, blob purity `1.000`), while staying identically `alpha = 0.0` on 24 non-sheet controls (`sphere`, `torus`, `cylinder`, `saddle`, `paraboloid`, `helicoid`, `ball`, Gaussians, clusters) and all clustered benchmarks (`benchmarks/unroll_battery.py`).
-3. **2.3–2.8× Faster Than Default UMAP & 1.5–2.1× Faster Than Opt-In Adam UMAP on CPU (`_cpu.py`):**
-   - Vectorized per-query IVF search, Parseval/parity 2D FFT reduction, progressive dyadic mesh (`h ≤ 2·lr`, max `512²`), and fused compiled pressure win **30 / 30** alternating warmed 8-core CPU races against unseeded `umap-learn 0.6.0` (both default legacy and opt-in `compatibility_layout=False` Adam pipelines) with bit-identical CPU repeats at a fixed thread count (`benchmarks/cpu_timing.py`).
-4. **4-Angle Morton Chart Refinement & Packed Query Selector (`megascale.py`, `_charts*.py`, `_atlas.py`, `_cuda.py`):**
-   - On **100M × 48** synthetic benchmarks (1× H100 with optional `cuda-bindings`), fits **nested** in **31.8 s** (`R15 = 0.132`, **26.4×** v0.1 / **1.45×** v0.2, `13.4 s` full 100M replay) and **continuous sheet** in **38.5 s** (`R15 = 0.220`, **10.6×** v0.1 / **1.26×** v0.2, `19.6 s` replay), both at **4.82 GB** peak allocated VRAM (**7.38 GB** reserved) with **0 / 100M** rows moving `> 5%` of map width.
-   - Blind public `Covertype` (581k × 10 continuous features) fits in **3.73 s** (`2.20 GB` VRAM, `R15 = 0.570` vs UMAP `0.230`, `Pur = 0.790` vs `0.675`, `GSp = 0.774` vs `0.485`, `0 / 581k` >5% replay).
-5. **Two-Reading Novelty & Distance-Transform Open-Space Placement (`ood.py`):**
-   - Separately standardizes neighborhood sparsity and relative isolation from the existing 15-NN distances (removing the whitening matrix and $N \times k \times D$ gather), beating plain 15-NN distance across multi-split averages on 4 of 5 evaluated datasets (`Immune +0.061`, `Hydra +0.044`, `MNIST +0.053`, `Fashion-MNIST +0.011` within noise; `Heart -0.012 to -0.029`; `benchmarks/novelty_splits.py`).
-   - Distance-transform open-space pockets with a continuous `min(1, d_min / s)` near-reference taper place `41–48%` of unseen `Immune` and `42%` of unseen `Hydra` cells clear of fitted reference points (vs `2%` for familiar test cells), with zero perturbation discontinuities and lazy backward-compatible `MERIDIAN.load()` for v0.2.0 files on both CPU and GPU.
-
-### API Changes Since v0.2.0
-- Removed the unused `ood_whiten_power` constructor argument on `MERIDIAN(...)`.
-- Updated internal helper signatures for `fit_ood_state`, `score_ood`, and `compute_developable_macro_metric`. Saved v0.2.0 `.meridian` files continue to load cleanly via `MERIDIAN.load()` (query state is rebuilt lazily on first use).
+1. **Native 3D (`n_components=3`) and general `n_components > 3` embeddings (`_nd.py`, `_charts_cuda.py`):**
+   - **3D (`n_components=3`):** Rank-3 Burer–Monteiro initialization, progressive dyadic 3D FFT particle-mesh repulsion (`64³` CPU / `96³` CUDA), batched `3×3` damped Newton `transform()`, 3D EDT open-space placement, and **native 3D mega-scale streaming** with 3D Morton Z-order charts and a fused `chart3d` CUDA kernel (`3D 2M` fits in `6.0 s / 2.23 GB` with `0` >5% replay). Recovers 3D Mammoth at `Procrustes R² = 0.954` vs UMAP 3D `0.450` and wins global rank correlation on **8 / 8** public benchmarks in `1.9–2.6 s` on an H100.
+   - **Higher dimensions (`n_components > 3`, e.g., 10D / 32D):** Rank-$d$ Burer–Monteiro initialization, stratified sampled Cauchy repulsion ($O(N \cdot S \cdot d)$), and batched $d\times d$ damped Newton `transform()`, beating 10D UMAP on both recall and global correlation (`Immune`: `0.276 vs 0.192` recall, `0.968 vs 0.228` global `r`, `18×` faster).
+2. **Native `metric="cosine" | "correlation" | "precomputed"` + `embed_anndata()` (`_metrics.py`, `anndata.py`):**
+   - Exact float64 chordal-sphere embeddings for `cosine` and `correlation` across CPU, CUDA, mega-scale, `transform()`, and `save()`/`load()`, plus sparse CSR / dense `precomputed` k-NN distance graphs with parallel Numba Dijkstra landmarks (no `N×N` densification). Beats `UMAP(metric="cosine")` on **18 / 18** recall and global cosine metrics across 6 datasets.
+   - Drop-in zero-hard-dependency `meridian.embed_anndata(adata, use_rep="X_pca", metric="cosine", key_added="X_meridian")` helper supporting both `obsm` matrices and `obsp` precomputed neighbor graphs.
+3. **4–7× sharper mega-scale `transform()` + incremental `partial_fit()` (`_incremental.py`, `megascale.py`, `ood.py`):**
+   - Post-refinement atlas synchronization and strictly scale-invariant Weiszfeld placement jump out-of-sample 15-NN recall on 2M megasets by **4.2×** (`nested`: `0.053 → 0.225`), **2.5×** (`sheet`), and **7.1×** (`branch`) at `6–10 ms` per 10k queries, while **100M × 48** fits in **29.8 s** (`4.82 GB` allocated VRAM, `0 / 100M` >5% replay, `0.0` drift).
+   - Incremental `model.partial_fit(X_new, freeze_reference=True | False)` supports zero-drift living-atlas appends (`ref_drift == 0.0`) and warm-started joint updates (`Immune` 6-batch cosine `partial_fit` reaches `0.923` purity vs `0.920` from scratch).
+4. **Open developmental trajectories & constant audit (`_macro.py`, `docs/design-constants.md`):**
+   - Mass-weighted median pair-scale calibration + disc-law contrast bound (zero new constants) opens outlier-heavy developmental hubs like Hydra by **`1.52–1.74×`** (`rec15 0.290 → 0.304`, `stab8 0.940 → 0.973`) and cuts Fashion-MNIST fragmentation (`1.5 → 1.3`), with an optional `compression` in `[0, 1)` knob (`default = 0.0`) for stronger trajectory opening.
+5. **Zero-warning PEP 639 packaging & `conda-forge` recipe:**
+   - Modern SPDX `license = "MIT"` metadata (`python -W error -m build` and `twine check --strict` emit zero warnings) plus a verified `packaging/conda-forge/recipe.yaml` and full 17-constant sensitivity audit in [`docs/design-constants.md`](docs/design-constants.md).
 
 ## Installation & Setup (CPU & GPU)
 
@@ -76,7 +73,7 @@ pip install torch --index-url https://download.pytorch.org/whl/cu124
 pip install "meridian-embed[cuda]"
 ```
 
-*(Note: GPU execution also works out of the box with plain `pip install meridian-embed` using pure PyTorch; adding `[cuda]` enables fused NVRTC top-k and chart kernels for the fastest 10M–100M runs.)*
+*(Note: GPU execution also works out of the box with plain `pip install meridian-embed` using pure PyTorch; adding `[cuda]` enables fused NVRTC top-k and 2D/3D chart kernels for the fastest 10M–100M runs.)*
 
 ### Option 3: Local Clone (Development & Benchmarks)
 
@@ -99,21 +96,26 @@ Force a specific backend at any time with `MERIDIAN(device="cpu")` or `MERIDIAN(
 
 ```python
 import numpy as np
-from meridian import MERIDIAN
+from meridian import MERIDIAN, embed_anndata
 
-# X_train: (N, D) float32/float64 array (e.g., PCA features or embeddings)
-model = MERIDIAN(device="auto", seed=42)
+# 2D or 3D embedding (Euclidean, cosine, correlation, or sparse CSR precomputed graph)
+model = MERIDIAN(n_components=2, metric="cosine", device="auto", seed=42)
 Y_train = model.fit_transform(X_train)          # (N, 2) float32 embedding
 
-# Zero-drift online projection for new samples (reference points never move)
-Y_new = model.transform(X_new)
+# Native 3D (or arbitrary d-D) embedding
+Y_3d = MERIDIAN(n_components=3, device="auto", seed=42).fit_transform(X_train)
 
-# Online projection with built-in per-point diagnostics
+# Zero-drift online projection + built-in per-point diagnostics
 out = model.transform_with_diagnostics(X_new)
 Y_new = out["Y"]                                # (M, 2) coordinates
 novelty = out["novelty"]                        # standardized sparsity + isolation novelty score
 distortion = out["distortion_kl"]               # macro Cauchy-KL residual
-anisotropy = out["crowding_anisotropy"]         # local sensitivity anisotropy
+
+# Incremental living-atlas append (freeze_reference=True guarantees 0.0 reference drift)
+model.partial_fit(X_batch2, freeze_reference=True)
+
+# Drop-in AnnData / Scanpy helper (zero hard dependency on scanpy/anndata)
+embed_anndata(adata, use_rep="X_pca", metric="cosine", key_added="X_meridian")
 
 # Save and reload with exact transform consistency (CPU <-> CUDA portable)
 model.save("atlas.meridian")
@@ -125,69 +127,73 @@ Y_check = loaded.transform(X_new)
 
 | Parameter | Default | Description |
 |---|---:|---|
+| `n_components` | `2` | Output dimensionality (`2`, native 3D FFT `3`, or general `d > 3`). |
+| `metric` | `"euclidean"` | `"euclidean"`, `"cosine"`, `"correlation"`, or `"precomputed"` (sparse CSR / dense distance matrix). |
 | `n_neighbors` | `15` | Local neighborhood size used for graph construction and online projection. |
+| `compression` | `0.0` | Optional sub-linear macro target compression in `[0, 1)` (`0.0` = default; `0.15–0.45` opens outlier-heavy trajectories). |
 | `device` | `"auto"` | `"auto"` (CUDA if available, else CPU), `"cpu"`, or `"cuda"`. |
 | `seed` | `42` | Random seed (CPU fits are bit-identical for a fixed seed and thread count). |
 | `init` | `"pca"` | Initialization (`"pca"` or `"random"` — both converge to the same global layout via Burer–Monteiro Gram homotopy). |
 | `n_epochs` | `260` | Particle-mesh optimization steps (automatically scaled for mega-scale `N > 250,000`). |
-| `grid_size` | `512` | Maximum 2D FFT grid size (uses progressive dyadic coarsening early for speed). |
+| `grid_size` | `512` | Maximum 2D FFT grid size (progressive dyadic coarsening early for speed; `64³`/`96³` in 3D). |
 
 <a id="benchmarks"></a>
 
-## Benchmarks (v0.3.0)
+## Benchmarks (v0.4.0)
 
-One locked default `MERIDIAN()` across 8 primary benchmarks plus 4 held-out public datasets never used in selection (`digits`, `USPS`, `KMNIST`, `Covertype 581k × 10` standardized continuous features). Stability is reported as **median / min** Procrustes $R^2$ over **8 fully reseeded random starts (`init="random"`)** vs the PCA-seed-42 layout:
+### 2D Primary (8) & Held-Out (4) Public Benchmarks
 
-| Dataset | 15-NN Recall (v0.3 / UMAP) | Label Purity (v0.3 / UMAP) | Global Spearman (v0.3 / UMAP) | Silhouette (v0.3 / UMAP) | Pieces/Class (v0.3 / UMAP) | 8-Start Stab (med / min) |
-|---|---:|---:|---:|---:|---:|---:|
-| `mnist70k` | **0.226** / 0.129 | **0.953** / 0.952 | **0.446**† / 0.299 | 0.53 / **0.55** | **1.0** / 1.0 | **0.977** / 0.789 |
-| `fmnist70k` | **0.300** / 0.156 | **0.773** / 0.709 | **0.831** / 0.640 | 0.13 / **0.18** | 1.5 / **1.1** | **0.993** / 0.988 |
-| `immune33k` | **0.173** / 0.139 | **0.927** / 0.922 | **0.931** / 0.564 | **0.11** / 0.00 | **3.4** / 3.6 | **0.974** / 0.957 |
-| `hydra22k` | **0.290** / 0.250 | **0.865** / 0.862 | **0.918** / 0.340 | 0.28 / **0.30** | **1.8** / 1.9 | **0.940** / 0.900 |
-| `heart60k` | **0.226** / 0.166 | **0.729** / 0.721 | **0.716** / 0.556 | **-0.24** / -0.27 | 3.4 / **3.0** | **0.980** / 0.957 |
-| `mammoth` (10k) | **0.772** / 0.716 | **0.967** / 0.966 | **0.964** / 0.824 | **0.30** / 0.26 | **1.8**‡ / 2.2 | **0.991** / 0.986 |
-| `hier30k` (60 cls) | **0.122** / 0.046 | **1.000** / 1.000 | **0.889** / 0.172 | 0.69 / **0.97** | **1.0** / 1.0 | **0.966** / 0.960 |
-| `swiss15k` | **0.830** / 0.730 | 0.960 / **0.962** | 0.366* / 0.392 | 0.20 / **0.31** | **1.0** / 1.0 | **0.997** / 0.990 |
-| *Held-out* `digits` | **0.556** / 0.536 | **0.977** / 0.975 | **0.577** / 0.368 | 0.56 / **0.61** | **1.5** / 1.6 | **0.986** / 0.937 |
-| *Held-out* `USPS` | **0.337** / 0.302 | 0.953 / **0.955** | **0.611** / 0.440 | 0.49 / **0.60** | **1.0** / 1.0 | **0.996** / 0.995 |
-| *Held-out* `KMNIST` | **0.236** / 0.164 | **0.953** / 0.951 | **0.491** / 0.378 | **0.15** / 0.12 | 3.0 / **2.8** | **0.958** / 0.915 |
-| *Held-out* `Covertype` (581k × 10) | **0.570** / 0.230 | **0.790** / 0.675 | **0.774** / 0.485 | — | — | 0/581k >5% replay |
+One locked default `MERIDIAN()` across 8 primary benchmarks plus 4 held-out public datasets (`digits`, `USPS`, `KMNIST`, `Covertype 581k × 10` standardized continuous features), compared against `umap-learn 0.6.0`:
 
-*\*On `swiss15k`, intrinsic `t`-parameter rank correlation is **0.9999** (`T15 = 1.000`, flat unrolled ribbon); ambient Euclidean global Spearman drops as expected for an unrolled surface.*
-*†`mnist70k` GPU seed 42 is `0.446` (5-seed GPU mean `0.456`, CPU seed 42 `0.459`).*
-*‡`mammoth` GPU seed 42 is `1.82` pieces (5-seed GPU mean `1.64`, CPU seed 42 `1.55`).*
+| Dataset (`N`) | 15-NN Recall (M / UMAP) | Global `r` (M / UMAP) | 15-NN Purity (M / UMAP) | Silhouette (M / UMAP) | Pieces/Class (M / UMAP) |
+|---|---:|---:|---:|---:|---:|
+| **Mammoth** (10k) | **0.773** / 0.716 | **0.963** / 0.824 | **0.967** / 0.966 | **0.30** / 0.26 | **1.8** / 2.2 |
+| **MNIST** (70k) | **0.226** / 0.129 | **0.443** / 0.299 | 0.953 / **0.955** | 0.53 / **0.55** | **1.0** / 1.1 |
+| **Fashion-MNIST** (70k) | **0.299** / 0.156 | **0.831** / 0.640 | **0.773** / 0.742 | 0.13 / **0.17** | **1.3** / 1.7 |
+| **Human Immune** (33.5k) | **0.180** / 0.139 | **0.921** / 0.564 | **0.929** / 0.926 | **0.11** / 0.06 | **3.4** / 3.6 |
+| **Hydra Atlas** (22.7k) | **0.304** / 0.250 | **0.903** / 0.340 | **0.866** / 0.864 | 0.29 / **0.31** | **1.8** / 1.9 |
+| **Human Heart** (60.7k) | **0.227** / 0.166 | **0.715** / 0.556 | **0.729** / 0.725 | **-0.24** / -0.25 | **3.4** / 3.5 |
+| **Cluster Tree** (30k) | **0.122** / 0.046 | **0.886** / 0.172 | **1.000** / **1.000** | **0.70** / 0.66 | **1.0** / 1.0 |
+| **Swiss Roll** (15k) | **0.830** / 0.730 | 0.366 / **0.392** | 0.960 / **0.962** | 0.20 / **0.23** | **1.0** / 1.0 |
+| *Digits* (1.8k, held-out) | **0.555** / 0.536 | **0.577** / 0.368 | **0.978** / 0.975 | 0.56 / **0.65** | **1.4** / 1.5 |
+| *USPS* (9.3k, held-out) | **0.337** / 0.302 | **0.597** / 0.440 | **0.953** / 0.952 | 0.48 / **0.55** | **1.0** / 1.1 |
+| *KMNIST* (70k, held-out) | **0.237** / 0.164 | **0.488** / 0.378 | **0.953** / 0.950 | 0.15 / **0.17** | **3.1** / 3.2 |
+| *Covertype* (581k, held-out) | **0.566** / 0.230 | **0.768** / 0.485 | **0.793** / 0.758 | — | — |
 
-*Stability note:* Under `init="random"`, UMAP's 8-start medians are `0.03–0.51` (mean `0.15`) vs MERIDIAN's `0.94–1.00` (mean `0.98`). Under UMAP's default spectral initialization reseeded, UMAP is much steadier—beating MERIDIAN on `MNIST` (`0.993` vs `0.977` med / `0.789` min) while still trailing on `Immune` (`0.716` vs `0.974`), `Digits` (`0.786` vs `0.986`), `Swiss Roll` (`0.888` vs `0.997`), and `Mammoth` (`0.935` vs `0.991`).
+### Native 3D Benchmarks (`n_components=3`, H100 vs Seeded CPU UMAP 3D)
 
-### Fair Paired 8-Thread CPU Speed (Warmed, Alternating Fresh Fits ×5)
-Pinned to 8 CPU cores (`taskset -c 0-7`), both methods warmed, against unseeded `umap.UMAP(n_jobs=8, random_state=None)` (`umap-learn 0.6.0`, both default legacy and opt-in `compatibility_layout=False` Adam pipelines — **30 / 30** races won, smallest single-run win `1.365×`):
-- **Mammoth (10k):** **1.50 s** — **2.29×** faster than default UMAP (`3.42 s`) / **1.52×** faster than Adam UMAP (`2.27 s`)
-- **Immune (33.5k):** **2.14 s** — **2.62×** faster than default UMAP (`5.59 s`) / **1.59×** faster than Adam UMAP (`3.40 s`)
-- **MNIST (70k):** **3.11 s** — **2.80×** faster than default UMAP (`8.71 s`) / **2.06×** faster than Adam UMAP (`6.39 s`; all-row purity **0.958**, `Sil = 0.550`, `pieces = 1.0`)
+| Dataset (`N`) | 3D 15-NN Recall (M / UMAP) | 3D Global `r` (M / UMAP) | 3D 15-NN Purity (M / UMAP) | 3D `R²` vs True XYZ | MERIDIAN GPU / UMAP CPU |
+|---|---:|---:|---:|---:|---:|
+| **Mammoth** (10k) | **0.753** / 0.730 | **0.978** / 0.858 | 0.966 / **0.967** | **0.954** / 0.450 | **1.9 s** / 9.0 s |
+| **Swiss Roll** (15k) | **0.793** / 0.756 | **0.994** / 0.525 | 0.960 / **0.964** | **0.995** / 0.470 | **1.9 s** / 5.8 s |
+| **Cluster Tree** (30k) | **0.106** / 0.058 | **0.900** / 0.146 | **1.000** / **1.000** | — | **2.1 s** / 13.4 s |
+| **Hydra Atlas** (22.7k) | 0.292 / **0.293** | **0.924** / 0.314 | **0.876** / 0.874 | — | **2.1 s** / 10.1 s |
+| **Human Immune** (33.5k) | **0.182** / 0.170 | **0.947** / 0.512 | **0.934** / 0.931 | — | **2.1 s** / 15.8 s |
+| **Human Heart** (60.7k) | **0.241** / 0.217 | **0.787** / 0.554 | **0.736** / 0.731 | — | **2.4 s** / 28.4 s |
+| **MNIST** (70k) | **0.302** / 0.241 | **0.509** / 0.297 | **0.957** / 0.956 | — | **2.6 s** / 30.6 s |
+| **Fashion-MNIST** (70k) | **0.337** / 0.266 | **0.860** / 0.603 | **0.777** / 0.746 | — | **2.6 s** / 32.4 s |
 
-### Mega-Scale GPU Throughput (1× H100, with optional `cuda-bindings`)
-- **Blind `Covertype` (581k × 10 continuous features):** **3.73 s**, **2.20 GB** peak allocated VRAM, `R15 = 0.570` (**2.48×** UMAP), `Pur = 0.790`, `GSp = 0.774`, **0 / 581,012** rows moved `> 5%` of map width on reprojection.
-- **100M × 48 Multiscale Nested Synthetic:** **31.8 s** fit (`13.4 s` full 100M replay), **4.82 GB** peak allocated VRAM (**7.38 GB** reserved), exact 15-NN recall **26.4×** higher than v0.1 (`0.005 → 0.132`, purity `1.000`, `GSp = 0.728`), **0 / 100,000,000** rows moved `> 5%` of map width (`max 1.06%`), `0.0` reference drift.
-- **100M × 48 Continuous Sheet Synthetic:** **38.5 s** fit (`19.6 s` full 100M replay), **4.82 GB** peak allocated VRAM (**7.38 GB** reserved), exact 15-NN recall **10.6×** higher than v0.1 (`0.021 → 0.220`, `GSp = 0.572`), **0 / 100,000,000** rows moved `> 5%` of map width (`max 1.76%`).
-- **2M Imbalanced Branching & Gaussian Null:** Branching stress eliminates spiky radial needles (`narrow ridges 25.9% → 0.94%`, `occupancy 9.1% → 17.5%`, `R15 0.076 → 0.115`, `GSp 0.934`, `0` >5% replay). Gaussian null forms one diffuse disk with no false islands (`0.036%` >5% replay in the outer radial decile).
-- *Note:* `4.82 GB` is PyTorch tensor peak allocation (`7.38 GB` reserved by the CUDA caching allocator), not a minimum GPU card-size guarantee; without optional `cuda-bindings`, the mega-scale path falls back cleanly to pure PyTorch.
+### CPU Speed, Cosine, Mega-Scale & Stability Highlights
 
-### Known Tradeoffs & Limitations (Disclosed Plainly)
-- **Extreme roll aspect ratios:** Per-component chart unrolling passes 49 / 50 cases on the extended battery (up through `height ×3` and `/8`), failing on `height ×5` at `N = 15k` on 2 of 3 seeds because a macro patch (`≤ 384` total) exceeds the inter-layer gap. Very narrow strips (`height /4`, `/8`, slit) preserve roll order (`t ≥ 0.996`) with some gentle curving rather than strict isometry.
-- **CPU vs GPU single-seed differences:** CPU and GPU use different random draw streams under the same density law; on CPU seed 42 specifically, `Mammoth` all-row purity is `0.964` (vs `0.967` GPU) and `Fashion-MNIST` is `1.7` pieces (vs `1.5` GPU), while `MNIST` CPU silhouette is higher (`0.550` vs `0.531` GPU).
-- **OOD novelty & placement tradeoffs:** The two-reading novelty score beats plain 15-NN distance across multi-split means on 4 of 5 evaluated datasets (`Immune +0.061` 13/17, `Hydra +0.044` 14/17, `MNIST +0.053` 14/14, `Fashion-MNIST +0.011 ± 0.006` 8/13 within noise), while trailing plain 15-NN on `Heart` (`-0.012` to `-0.029`). Open-space placement raises unseen biological clearance (`41–48%` Immune, `42%` Hydra), at a small `0.003–0.004` (`~2%` relative) 15-NN recall cost on in-distribution test queries (`purity` rises slightly by `+0.0003–0.0009`). On streaming fits (`N > 250k`), the open-space move is gated above the maximum novelty seen during the stream, so most new points stay at local placement unless strongly out-of-distribution.
-- **Mega-scale `transform()` granularity:** Reprojection stays within 5% of map width for 100% of structured 100M rows, while `transform()` runs at frozen-atlas granularity (lower 15-NN recall than the chart-refined `fit()` coordinates).
-- **Determinism & Serialization:** CPU fits are bit-identical for a fixed seed and thread count (changing thread count shifts points by up to ~2.5% of map width); mega-scale `_choose_atlas` is bit-identical on both CPU and CUDA, while CUDA fits can show minor float32 atomic reduction differences across runs (up to ~3.4% of map width on 300k streaming refits). `save()` / `load()` uses Python `pickle`; load only trusted model files.
+- **Warmed 8-core CPU speed vs unseeded `umap-learn 0.6.0` (30 / 30 wins):** `Mammoth` **1.17–1.48 s** (`2.1–2.6×` default, `1.6×` Adam), `Immune 33k` **1.69–2.31 s** (`2.3–3.1×` default, `1.7×` Adam), `MNIST 70k` **2.61–3.23 s** (`2.7–3.2×` default, `2.1–2.3×` Adam) with equal or higher purity.
+- **Cosine metric (`metric="cosine"`, 6 sets):** Beats `UMAP(metric="cosine")` on **18 / 18** cosine 15-NN recall, 100-NN recall, and global cosine correlation metrics (e.g., `Immune 33k`: `0.174 vs 0.137` recall, `0.890 vs 0.544` global cosine `r`, `1.44 s` GPU vs `60.7 s` CPU UMAP).
+- **100M-point single-GPU scaling (`100M × 48`, 1× H100):** `nested` **29.8 s** fit (`4.82 GB` allocated VRAM, `R15 = 0.214`, `purity = 1.000`, `GSp = 0.724`, `tr10k = 6.8 ms`, `0 / 100M` >5% replay, `0.0` drift); **3D 2M `nested`** **6.0–6.4 s** (`2.23 GB` VRAM, `0 / 2M` >5% replay).
+- **8-start random-init stability:** Median Procrustes `R²` across 8 primary benchmarks is **0.96–1.00** (`Hydra` rose `0.940 → 0.973`, `min 0.922`), vs `0.03–0.51` (mean `0.15`) for UMAP under `init="random"`. Under UMAP's default spectral start reseeded, UMAP is steadier on `MNIST` (`0.993` vs MERIDIAN `0.978` med / `0.789` min) while trailing sharply on `Immune` (`0.716` vs `0.974`), `Mammoth` (`0.935` vs `0.991`), and `Digits` (`0.786` vs `0.988`).
 
-## Tests & Reproducible Benchmarks
+## Known Limitations
+
+- **Tall 5× aspect-ratio coiled sheets** still stay coiled on 2 of 3 seeds at `N = 15,000` (default macro patches span the interlayer gap; passing `n_macro=384` unrolls them).
+- **3D on CPU** uses a `64³` grid (vs `96³` on CUDA) and takes ~16–32 s on 33k–70k sets; 3D embeddings of continuous thin surfaces (Mammoth, Swiss Roll) can appear slightly filamentous compared to 2D filled islands.
+- **Mega-scale (`N > 250,000`) caveats:** Open-space placement stays off for fitted rows, `n_components > 3` skips 2D/3D Morton chart refinement (using atlas placement directly), and on `Covertype 581k` post-refine atlas sync leaves a tiny `0.0012%` (2D) / `0.018%` (3D) seam replay tail >5%.
+- **Determinism:** CPU fits are bit-identical for a fixed seed and thread count; changing thread counts or running streaming CUDA fits produces small floating-point variations.
+- **Design constants:** See [`docs/design-constants.md`](docs/design-constants.md) for a full 17-constant sensitivity audit.
+
+## Running Tests & Benchmarks
 
 ```bash
 pytest -v
-python benchmarks/ablation.py <dataset.npz>
-python benchmarks/unroll_battery.py --seeds 0 1 2
-python benchmarks/novelty_splits.py <dataset.npz>
-python benchmarks/cpu_timing.py --adam <mammoth.npz> <immune.npz> <mnist.npz>
-python benchmarks/scaling.py --kind branch --n 2000000 --name branch2m --out out.json
+python benchmarks/unroll_battery.py --seeds 0
+python benchmarks/cpu_timing.py --adam --threads 8 --repeats 5 <dataset_path.npz>
 ```
 
 ## Citation
@@ -199,7 +205,7 @@ If you use MERIDIAN in your work, please cite it via GitHub's **"Cite this repos
   author  = {Tarashansky, Alexander},
   title   = {{MERIDIAN}: Multi-Scale Particle-Mesh Manifold Embedding},
   year    = {2026},
-  version = {0.3.0},
+  version = {0.4.0},
   url     = {https://github.com/openevidence/meridian}
 }
 ```

@@ -263,3 +263,24 @@ def test_exponential_draws_exhaust_distinct_support_before_repetition(device):
         assert torch.equal(ids, draw())
         assert torch.equal((ids[:len(x)] % len(x)).sort().values.cpu(), torch.arange(len(x)))
         assert (ids >= 0).all() and (ids < len(points)).all()
+
+
+def test_megascale_sparse_query_matches_dense_and_high_d_replay():
+    from scipy import sparse
+    rng = np.random.default_rng(17)
+    centers = rng.normal(0.0, 4.0, size=(6, 16)).astype(np.float32)
+    labels = np.repeat(np.arange(6), 120)
+    X = centers[labels] + 0.35 * rng.normal(size=(len(labels), 16)).astype(np.float32)
+
+    m2 = fit_meridian_megascale(MERIDIAN(device="cpu", seed=42), X, atlas_size=240, n_polish_epochs=4)
+    out_dense = m2.transform_with_diagnostics(X[:24], compute_ift=True)
+    out_sparse = m2.transform_with_diagnostics(sparse.csr_matrix(X[:24]), compute_ift=True)
+    for key in ("Y", "novelty", "in_dist_support", "distortion_kl", "crowding_anisotropy", "jacobian_norm"):
+        np.testing.assert_allclose(out_sparse[key], out_dense[key], rtol=1e-5, atol=1e-5)
+
+    m10 = fit_meridian_megascale(MERIDIAN(n_components=10, device="cpu", seed=42), X, atlas_size=240, n_polish_epochs=4)
+    assert m10.embedding_.shape == (len(X), 10)
+    Y_rep = m10.transform(X[:120])
+    span = float(np.linalg.norm(m10.embedding_.max(axis=0) - m10.embedding_.min(axis=0)))
+    rel_err = np.linalg.norm(Y_rep - m10.embedding_[:120], axis=1) / max(span, 1e-6)
+    assert float((rel_err > 0.05).mean()) == 0.0

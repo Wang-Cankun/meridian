@@ -216,35 +216,59 @@ def calibrate_local_affinities(
     knn_dists: torch.Tensor,
     target_perplexity: float | None = None,
     n_iter: int = 24,
+    valid: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute per-point (rho_i, sigma_i, p_ij) via vectorized binary search."""
     N, k = knn_dists.shape
     dev = knn_dists.device
-    target = math.log2(max(k, 2)) if target_perplexity is None else float(target_perplexity)
+    if valid is None:
+        target: float | torch.Tensor = math.log2(max(k, 2)) if target_perplexity is None else float(target_perplexity)
+    else:
+        deg = valid.sum(dim=1, keepdim=True).clamp_min(2).float()
+        target = torch.log2(deg) if target_perplexity is None else float(target_perplexity)
 
     with torch.no_grad():
         rho = knn_dists[:, 0].clone()
         delta = torch.clamp(knn_dists - rho.unsqueeze(1), min=0.0)
         lo = torch.full((N, 1), 1e-6, device=dev, dtype=torch.float32)
-        hi = torch.clamp(delta[:, -1:], min=1e-3) * 10.0
-        for _ in range(6):
-            val = torch.exp(-delta / hi).sum(dim=1, keepdim=True)
-            hi = torch.where(val < target, hi * 4.0, hi)
+        if valid is None:
+            hi = torch.clamp(delta[:, -1:], min=1e-3) * 10.0
+            for _ in range(6):
+                val = torch.exp(-delta / hi).sum(dim=1, keepdim=True)
+                hi = torch.where(val < target, hi * 4.0, hi)
 
-        for _ in range(n_iter):
-            mid = 0.5 * (lo + hi)
-            val = torch.exp(-delta / mid).sum(dim=1, keepdim=True)
-            lo = torch.where(val < target, mid, lo)
-            hi = torch.where(val >= target, mid, hi)
+            for _ in range(n_iter):
+                mid = 0.5 * (lo + hi)
+                val = torch.exp(-delta / mid).sum(dim=1, keepdim=True)
+                lo = torch.where(val < target, mid, lo)
+                hi = torch.where(val >= target, mid, hi)
 
-        sigma = 0.5 * (lo + hi).squeeze(1)
-        p = torch.clamp(torch.exp(-delta / torch.clamp(sigma.unsqueeze(1), min=1e-8)), min=1e-6, max=1.0)
+            sigma = 0.5 * (lo + hi).squeeze(1)
+            p = torch.clamp(torch.exp(-delta / torch.clamp(sigma.unsqueeze(1), min=1e-8)), min=1e-6, max=1.0)
+        else:
+            vf = valid.to(delta.dtype)
+            d_max = (delta * vf).max(dim=1, keepdim=True).values
+            hi = torch.clamp(d_max, min=1e-3) * 10.0
+            for _ in range(6):
+                val = (torch.exp(-delta / hi) * vf).sum(dim=1, keepdim=True)
+                hi = torch.where(val < target, hi * 4.0, hi)
+
+            for _ in range(n_iter):
+                mid = 0.5 * (lo + hi)
+                val = (torch.exp(-delta / mid) * vf).sum(dim=1, keepdim=True)
+                lo = torch.where(val < target, mid, lo)
+                hi = torch.where(val >= target, mid, hi)
+
+            sigma = 0.5 * (lo + hi).squeeze(1)
+            p_raw = torch.clamp(torch.exp(-delta / torch.clamp(sigma.unsqueeze(1), min=1e-8)), min=1e-6, max=1.0)
+            p = torch.where(valid, p_raw, torch.zeros_like(p_raw))
     return rho, sigma, p
 
 
 def symmetrize_knn_edges(
     knn_idx: torch.Tensor,
     p_dir: torch.Tensor,
+    valid: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fuzzy union p_sym = p_ij + p_ji - p_ij * p_ji returning both directions."""
     N, k = knn_idx.shape
@@ -253,6 +277,15 @@ def symmetrize_knn_edges(
         src = torch.arange(N, device=dev, dtype=torch.long).unsqueeze(1).expand(N, k).reshape(-1)
         dst = knn_idx.reshape(-1)
         w = p_dir.reshape(-1)
+        if valid is not None:
+            mask = valid.reshape(-1) & (src != dst)
+            src = src[mask]
+            dst = dst[mask]
+            w = w[mask]
+            if src.numel() == 0:
+                empty_i = torch.empty(0, device=dev, dtype=torch.long)
+                empty_w = torch.empty(0, device=dev, dtype=torch.float32)
+                return empty_i, empty_i, empty_w
 
         u = torch.minimum(src, dst)
         v = torch.maximum(src, dst)

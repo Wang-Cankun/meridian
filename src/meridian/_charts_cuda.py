@@ -104,9 +104,116 @@ extern "C" __global__ __launch_bounds__(N) void chart(
 """
 
 
+_SOURCE_3D = r"""
+constexpr int N = 1024;
+
+__device__ float average3(float value, float* scratch) {
+    const int i = threadIdx.x;
+    scratch[i] = value;
+    __syncthreads();
+    for (int stride = N / 2; stride; stride /= 2) {
+        if (i < stride) scratch[i] += scratch[i + stride];
+        __syncthreads();
+    }
+    const float mean = scratch[0] / N;
+    __syncthreads();
+    return mean;
+}
+
+__device__ float distance2_3(float3 a, float3 b) {
+    const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+    return dx * dx + dy * dy + dz * dz;
+}
+
+extern "C" __global__ __launch_bounds__(N) void chart3d(
+    float3* positions, const long long* indices, const float* weights,
+    const int k, const int steps
+) {
+    __shared__ float3 initial[N], current[N], reverse[N];
+    __shared__ float scratch[N];
+    const int i = threadIdx.x;
+    const int row = blockIdx.x * N + i, first = row * k;
+    const float frac = float(k) / N;
+    float3 z = positions[row];
+    initial[i] = z;
+    float h2 = average3(z.x*z.x + z.y*z.y + z.z*z.z, scratch) * powf(frac, 2.f / 3.f);
+    float count;
+    for (int t = 0; t < 3; ++t) {
+        const float inverse = 1.f / fmaxf(h2, 1e-12f);
+        float mass = 0.f;
+        #pragma unroll 8
+        for (int j = 0; j < N; ++j) {
+            const float r = distance2_3(z, initial[j]) * inverse;
+            if (j != i) mass += 1.f / (1.f + r*r);
+        }
+        count = fmaxf(average3(mass, scratch), 1e-6f);
+        if (t < 2) h2 *= powf(k / count, 2.f / 3.f);
+    }
+    h2 = fmaxf(h2, 1e-12f);
+    const float h = sqrtf(h2);
+    float mass = 0.f;
+    for (int j = 0; j < k; ++j) {
+        const float r = distance2_3(z, initial[indices[first + j]]) / h2;
+        mass += 1.f / (1.f + r*r);
+    }
+    const float excess = fmaxf(average3(mass/k, scratch) * (N-1) / count - 1.f, 0.f);
+    const float tether = frac / (excess*excess + frac);
+    z.x /= h; z.y /= h; z.z /= h;
+    initial[i] = z;
+    float mx = 0, my = 0, mz = 0, v = 0;
+    for (int t = 0; t < steps; ++t) {
+        current[i] = z;
+        reverse[i] = make_float3(0.f, 0.f, 0.f);
+        __syncthreads();
+        float ax = 0, ay = 0, az = 0;
+        for (int j = first; j < first + k; ++j) {
+            const int target = indices[j];
+            const float3 a = current[target];
+            const float r = distance2_3(z, a);
+            const float w = .5f * weights[j] * r / (1.f + r*r);
+            const float dx = w * (z.x - a.x), dy = w * (z.y - a.y), dz = w * (z.z - a.z);
+            ax += dx; ay += dy; az += dz;
+            atomicAdd(&reverse[target].x, -dx);
+            atomicAdd(&reverse[target].y, -dy);
+            atomicAdd(&reverse[target].z, -dz);
+        }
+        float fx = 0, fy = 0, fz = 0;
+        #pragma unroll 8
+        for (int j = 0; j < N; ++j) {
+            const float3 a = current[j], b = initial[j];
+            const float r = distance2_3(z, a), s = distance2_3(z, b);
+            const float q = 1.f / (1.f + r*r);
+            const float w = r*q*q + .25f / (1.f + r), u = .25f / (1.f + s);
+            fx += w * (z.x - a.x) - u * (z.x - b.x);
+            fy += w * (z.y - a.y) - u * (z.y - b.y);
+            fz += w * (z.z - a.z) - u * (z.z - b.z);
+        }
+        __syncthreads();
+        const float dx = ax + reverse[i].x - fx/count + tether * (z.x - initial[i].x);
+        const float dy = ay + reverse[i].y - fy/count + tether * (z.y - initial[i].y);
+        const float dz = az + reverse[i].z - fz/count + tether * (z.z - initial[i].z);
+        mx = .8f*mx + .2f*dx; my = .8f*my + .2f*dy; mz = .8f*mz + .2f*dz;
+        v = .95f*v + .05f*(dx*dx + dy*dy + dz*dz);
+        const float u = float(t) / steps;
+        const float step = .5f * (1.f - u*u) / (sqrtf(v) + 1e-6f);
+        z.x -= step*mx; z.y -= step*my; z.z -= step*mz;
+    }
+    positions[row] = make_float3(z.x*h, z.y*h, z.z*h);
+}
+"""
+
+
 def optimize_cuda(z, idx, weights, steps):
     """Run in-place on the current PyTorch stream if CUDA bindings are present."""
     assert z.shape[1:] == (1024, 2) and idx.shape == weights.shape
     assert idx.dtype == torch.int64 and z.dtype == weights.dtype == torch.float32
     return launch(_SOURCE, b"chart", (z, idx, weights), (idx.shape[-1], steps),
+                  len(z), 1024, fast_math=True)
+
+
+def optimize_cuda_3d(z, idx, weights, steps):
+    """Run 3D fused chart optimization in-place on CUDA if bindings are present."""
+    assert z.shape[1:] == (1024, 3) and idx.shape == weights.shape
+    assert idx.dtype == torch.int64 and z.dtype == weights.dtype == torch.float32
+    return launch(_SOURCE_3D, b"chart3d", (z, idx, weights), (idx.shape[-1], steps),
                   len(z), 1024, fast_math=True)
