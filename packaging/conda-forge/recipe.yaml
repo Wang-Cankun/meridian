@@ -13,7 +13,7 @@ package:
 
 source:
   url: https://pypi.org/packages/source/${{ name[0] }}/${{ name }}/meridian_embed-${{ version }}.tar.gz
-  sha256: f631a7ae9e5f7278e24c3229e93fd00845d979db1e8b2920224e68f9905f938d
+  sha256: fe5ae844c8f80b4e7cf457b24698ce0d3e1d7896a5adb2ee28fd88e74cd42436
 
 build:
   noarch: python
