@@ -34,18 +34,14 @@ Requires Python `>= 3.10` (macOS, Linux, or Windows). `MERIDIAN(device="auto")` 
 ### Option 1: CPU-Only (macOS, Linux, Windows)
 
 ```bash
-# Create a fresh environment (optional, recommended)
-python -m venv .venv && source .venv/bin/activate
-
-# Install MERIDIAN directly from GitHub (works out of the box on multi-core CPU)
-pip install "git+https://github.com/openevidence/meridian.git"
+pip install meridian-embed
 ```
 
 *Smaller Linux CPU-only install (skip downloading CUDA PyTorch wheels):*
 
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/cpu
-pip install "git+https://github.com/openevidence/meridian.git"
+pip install meridian-embed
 ```
 
 ### Option 2: NVIDIA GPU (CUDA 12+)
@@ -55,10 +51,10 @@ pip install "git+https://github.com/openevidence/meridian.git"
 pip install torch --index-url https://download.pytorch.org/whl/cu124
 
 # 2. Install MERIDIAN with optional fused CUDA kernels for maximum 10M-100M GPU throughput
-pip install "meridian-embed[cuda] @ git+https://github.com/openevidence/meridian.git"
+pip install "meridian-embed[cuda]"
 ```
 
-*(Note: GPU execution also works out of the box with plain `pip install "git+https://github.com/openevidence/meridian.git"` using pure PyTorch; adding `[cuda]` enables fused NVRTC top-k and chart kernels for the fastest 10M–100M runs.)*
+*(Note: GPU execution also works out of the box with plain `pip install meridian-embed` using pure PyTorch; adding `[cuda]` enables fused NVRTC top-k and chart kernels for the fastest 10M–100M runs.)*
 
 ### Option 3: Local Clone (Development & Benchmarks)
 
