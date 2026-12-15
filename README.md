@@ -2,9 +2,9 @@
 
 **MERIDIAN** is a PyTorch + Numba manifold embedding algorithm designed to balance **local neighborhood fidelity** with **long-range global geometry**, unroll **general coiled 2D surfaces** (including tall/short, holed, noisy, and multi-component mixes), run **faster than both default and opt-in Adam `umap-learn` on multi-core CPUs**, support **zero-drift online `transform()`**, and scale on a single GPU to **100M+ points in ~32–39 seconds**.
 
-![MERIDIAN v0.3.0 vs UMAP and PaCMAP](docs/meridian-fig1-gallery.png)
+![MERIDIAN v0.3.0 vs UMAP and PaCMAP](https://raw.githubusercontent.com/openevidence/meridian/main/docs/meridian-fig1-gallery.png)
 
-![CPU speed, unrolling battery, random-start stability, online novelty, and 100M scaling](docs/meridian-fig2-cpu-stability-scale.png)
+![CPU speed, unrolling battery, random-start stability, online novelty, and 100M scaling](https://raw.githubusercontent.com/openevidence/meridian/main/docs/meridian-fig2-cpu-stability-scale.png)
 
 ## What Is New in v0.3.0
 
