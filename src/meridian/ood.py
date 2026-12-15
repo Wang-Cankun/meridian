@@ -93,6 +93,12 @@ def score_ood(
         null = ood_dev_state["null"]
         cdf = torch.searchsorted(null, novelty) / len(null)
         s_in = 1.0 - cdf.pow(k_pow)
+        if valid is not None and not bool(has.all()):
+            # A precomputed query row with zero edges has no reference neighbors:
+            # mark it strictly novel (above the entire reference null) with zero support.
+            empty_nov = float(null[-1].item()) + 2.0 * max(float(ood_dev_state["spread"]), 1e-3)
+            novelty = torch.where(has, novelty, torch.full_like(novelty, empty_nov))
+            s_in = torch.where(has, s_in, torch.zeros_like(s_in))
         return novelty, s_in
 
 
@@ -283,7 +289,7 @@ def place_queries_with_diagnostics(
                 # Estimate local 2D scale from strictly distinct neighbor pairs so
                 # duplicate or coincident atlas twins cannot collapse h2 to zero.
                 r2_max = r2.amax(dim=(1, 2))
-                tol = (r2_max * 1e-6).clamp_min(1e-12)[:, None, None]
+                tol = (r2_max * 1e-12).clamp_min(1e-24)[:, None, None]
                 distinct_r2 = torch.where(r2 > tol, r2, torch.full_like(r2, float("inf")))
                 nn_r2 = distinct_r2.min(dim=2).values
                 fin_nn = torch.isfinite(nn_r2)
@@ -363,7 +369,19 @@ def place_queries_with_diagnostics(
         spacing = ood_dev_state["d_near"][idx.gather(1, which[:, None]).flatten()]
         novel = novel * torch.where(near < spacing, near / spacing.clamp_min(1.e-30), torch.ones_like(near))
         local = (2.0 * radius / move.norm(dim=1).clamp_min(1.e-12)).clamp_max(1.0)
-        result["Y"][sl] = y + (novel + (unsupported - novel).clamp_min(0.0) * local)[:, None] * move
+        y_placed = y + (novel + (unsupported - novel).clamp_min(0.0) * local)[:, None] * move
+        empty_q = (v_sl.sum(dim=1) == 0) if v_sl is not None else None
+        if empty_q is not None and bool(empty_q.any()):
+            # Place completely disconnected precomputed query rows in open space outside the
+            # reference map, invariant to reference row order (never collapsing onto Y_ref[0]).
+            y_ref = dev_state["Y_ref"]
+            y_mean = y_ref.mean(dim=0)
+            y_rad = (y_ref - y_mean[None, :]).norm(dim=1).max().clamp_min(1.0)
+            e0 = torch.zeros_like(y_mean)
+            e0[0] = 1.0
+            open_pt = y_mean + (1.25 * y_rad) * e0
+            y_placed = torch.where(empty_q[:, None], open_pt[None, :].expand_as(y_placed), y_placed)
+        result["Y"][sl] = y_placed
         if return_diagnostics:
             result["novelty"][sl] = novelty
             result["in_dist_support"][sl] = support
@@ -373,6 +391,9 @@ def place_queries_with_diagnostics(
                 # Triangle bound from nearest reference patch to every landmark
                 p_near = dev_state["macro_assign"][idx[:, 0]]
                 d_in = dev_state["D_macro"][p_near] + near[:, None]
+                if empty_q is not None and bool(empty_q.any()):
+                    d_far = torch.full_like(d_in, max(float(med_d_macro), 1.0) * 10.0)
+                    d_in = torch.where(empty_q[:, None], d_far, d_in)
                 result["distortion_kl"][sl] = _distortion_from_dist(d_in, result["Y"][sl], dev_state, med_d_macro, R0)
             else:
                 result["distortion_kl"][sl] = 0.0

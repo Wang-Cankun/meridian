@@ -224,3 +224,119 @@ def test_compiled_pressure_matches_both_tensor_moments():
         expected = [float((u * local).sum()) / (float((u.norm(dim=1) * local.norm(dim=1)).sum()) + 1.e-8)
                     for u in (relative, att - rep)]
         np.testing.assert_allclose(pressure(y, ids, mass, heat, att, rep), expected, atol=2.e-6)
+
+
+def test_mesh3d_matches_explicit_padded_fft():
+    from meridian._nd import fft_cauchy_repulsion_3d
+
+    gen = torch.Generator().manual_seed(733)
+    y = torch.randn((2400, 3), generator=gen)
+    y[42] *= 80.0
+    weights = 0.1 + torch.rand(len(y), generator=gen)
+    for side in (12, 24, 32):
+        for core, mass in ((True, weights), (False, None)):
+            ref, z_ref, _ = fft_cauchy_repulsion_3d(
+                y, grid_size=side, beta_rep=0.27, mass_pt=mass, core=core, return_grid=True
+            )
+            got, z_got = fft_cauchy_repulsion_3d(
+                y, grid_size=side, beta_rep=0.27, mass_pt=mass, core=core, return_grid=False
+            )
+            np.testing.assert_allclose(z_got, z_ref, rtol=3e-6)
+            assert torch.norm(got - ref) < 5e-6 * torch.norm(ref)
+
+
+def test_compiled_3d_cpu_kernels_match_tensor_references():
+    from meridian._cpu import Attraction, Landmarks, MacroForce, adam_step, pressure, mesh_limits_3d
+    from meridian.meridian import _macro_cauchy_grad
+
+    gen = torch.Generator().manual_seed(911)
+    y = torch.randn((120, 3), generator=gen)
+
+    # mesh_limits_3d
+    y_big = torch.randn((3001, 3), generator=gen)
+    np.testing.assert_allclose(
+        mesh_limits_3d(y_big).numpy(),
+        np.quantile(y_big.numpy(), [0.0005, 0.9995], axis=0),
+        rtol=1e-5,
+    )
+
+    # Attraction 3D + fused P3M
+    neigh = torch.cdist(y, y).argsort()[:, 1:9]
+    src, dst, w = symmetrize_knn_edges(neigh, torch.rand(neigh.shape, generator=gen))
+    att = Attraction(len(y), src, dst, w)
+    delta = y[src] - y[dst]
+    r2 = delta.square().sum(1)
+    inv = 1.0 / (1.0 + r2)
+    sq = inv.sqrt()
+    ref_a = torch.zeros_like(y).index_add_(0, src, (2.5 * w * (inv + 0.01 * sq))[:, None] * delta)
+    torch.testing.assert_close(att(y, 2.5), ref_a, rtol=2e-5, atol=2e-6)
+    mass = 0.5 + torch.rand(len(y), generator=gen)
+    h, eps_s = 0.4, 0.16
+    k_sub = sq * ((eps_s * eps_s + r2).pow(-1.5) - (h * h + r2).pow(-1.5)) * (mass[src] * mass[dst])
+    ref_p3m = torch.zeros_like(y).index_add_(0, src, (-1.7 * k_sub)[:, None] * delta)
+    got_a, got_p3m = att.with_p3m_3d(y, 2.5, -1.7, h, eps_s, mass)
+    torch.testing.assert_close(got_a, ref_a, rtol=2e-5, atol=2e-6)
+    torch.testing.assert_close(got_p3m, ref_p3m, rtol=2e-5, atol=2e-5)
+
+    # MacroForce 3D
+    z = torch.randn((60, 3), generator=gen)
+    tgt = torch.cdist(torch.randn((60, 8), generator=gen), torch.randn((60, 8), generator=gen))
+    wt = torch.rand((60, 60), generator=gen)
+    exp_g, exp_r = _macro_cauchy_grad(z, tgt, wt)
+    got_g, got_r = MacroForce(tgt, wt)(z)
+    np.testing.assert_allclose(got_r, exp_r, rtol=2e-6)
+    torch.testing.assert_close(got_g, exp_g, rtol=1e-4, atol=2e-6)
+
+    # Landmarks 3D
+    idx_l = torch.randint(12, (80, 4), generator=gen)
+    wl = torch.rand((80, 4), generator=gen)
+    dense = torch.zeros(80, 13).scatter_add_(1, idx_l, wl)
+    mass_l = dense.sum(0)
+    lm = Landmarks(idx_l, wl, mass_l)
+    y80 = torch.randn((80, 3), generator=gen)
+    g13 = torch.randn((13, 3), generator=gen)
+    torch.testing.assert_close(lm.reduce(y80), (dense.T @ y80) / mass_l[:, None].clamp_min(1e-8))
+    torch.testing.assert_close(lm.spread(g13), dense @ g13)
+
+    # adam_step 3D
+    ya = torch.randn((50, 3), generator=gen)
+    m0, v0 = torch.zeros_like(ya), torch.zeros_like(ya)
+    yr, mr, vr = ya.clone(), m0.clone(), v0.clone()
+    grad = torch.randn(ya.shape, generator=gen) * 70.0
+    g_c = grad * (50.0 / torch.linalg.vector_norm(grad, dim=1, keepdim=True).clamp_min(50.0))
+    mr = 0.85 * mr + 0.15 * g_c
+    vr = 0.99 * vr + 0.01 * g_c.square()
+    st = 0.15 * (mr / 0.15) / ((vr / 0.01).sqrt() + 1e-8)
+    yr -= st * (0.1 / torch.linalg.vector_norm(st, dim=1, keepdim=True).clamp_min(0.1))
+    adam_step(ya, grad, m0, v0, 0.85, 0.99, 1, 0.15, 0.1, 1e-8)
+    torch.testing.assert_close(ya, yr, rtol=1e-5, atol=1e-6)
+
+    # pressure 3D
+    ids_p = torch.randint(12, (120,), generator=gen)
+    mp = torch.bincount(ids_p, minlength=14).float().clamp_min(1.0)
+    hp = torch.randn((14, 14), generator=gen).softmax(1)
+    att_p = torch.randn((120, 3), generator=gen)
+    rep_p = torch.randn((120, 3), generator=gen)
+    means_p = torch.zeros(14, 3).index_add_(0, ids_p, y) / mp[:, None]
+    rel_p = y - (hp @ means_p)[ids_p]
+    loc_p = att_p + rep_p
+    exp_p = [
+        float((u * loc_p).sum()) / (float((u.norm(dim=1) * loc_p.norm(dim=1)).sum()) + 1e-8)
+        for u in (rel_p, att_p - rep_p)
+    ]
+    np.testing.assert_allclose(pressure(y, ids_p, mp, hp, att_p, rep_p), exp_p, atol=2e-6)
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+def test_optimize_cpu_charts_matches_pytorch_reference(dim):
+    from meridian._charts import _graph, _optimize
+    from meridian._cpu import optimize_cpu_charts
+
+    gen = torch.Generator().manual_seed(42 + dim)
+    x = torch.randn(2, 256, 16, generator=gen)
+    y = x[:, :, :dim].contiguous()
+    y -= y.mean(1, keepdim=True)
+    idx, w = _graph(x, 15)
+    expected = _optimize(y, idx, w, 4)
+    got = optimize_cpu_charts(y.clone(), idx, w, 4)
+    assert float(torch.abs(got - expected).mean()) < 1e-5

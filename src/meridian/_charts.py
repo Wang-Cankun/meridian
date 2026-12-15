@@ -78,23 +78,32 @@ def _field(weights, q, sources):
 
 def _optimize(y, idx, weights, steps):
     """Portable reference of the fused accelerator in _charts_cuda (2D, 3D, and d>3)."""
+    import math
     groups, size, k = idx.shape
     out_dim = y.shape[-1]
-    vol_exp = 2.0 / float(out_dim)
     d2 = _squared_distance(y, y)
-    h2 = y.square().sum(2).mean(1)[:, None, None] * ((k / size) ** vol_exp)
-    # Ball volume scales as radius^d; two fixed-point updates match neighbor mass to k.
-    for t in range(3):
-        q = (1 + (d2 / h2.clamp_min(1e-12)).square()).reciprocal_()
+    # Dimension-free log-Newton calibration of chart bandwidth h so mean neighbor mass == k.
+    log_h2 = torch.log(
+        (y.square().sum(2).mean(1) * ((k / size) ** (2.0 / float(out_dim)))).clamp_min(1e-12)
+    )[:, None, None]
+    log_k = math.log(float(k))
+    for t in range(6):
+        inv_h2 = torch.exp(-log_h2)
+        q = (1.0 + (d2 * inv_h2).square()).reciprocal_()
         q.diagonal(dim1=1, dim2=2).zero_()
         count = q.sum(2).mean(1)[:, None, None].clamp_min(1e-6)
-        if t < 2:
-            h2 = h2 * ((k / count) ** vol_exp)
-    h = h2.clamp_min(1e-12).sqrt()
-    # Compare the graph's support to a random permutation of this same
-    # chart. If no excess support exists, don't manufacture local islands.
-    edge_mass = q.gather(2, idx).mean((1, 2))[:, None, None]
-    excess = (edge_mass * (size - 1) / count - 1).clamp_min_(0)
+        err_h = log_k - torch.log(count)
+        if bool((err_h.abs() < 0.02).all()):
+            break
+        if t < 5:
+            deriv = (2.0 * (q * (1.0 - q)).sum(2).mean(1)[:, None, None] / count).clamp_min(0.15)
+            step_h = torch.where(err_h.abs() < 0.02, torch.zeros_like(err_h), torch.clamp(err_h / deriv, -2.5, 2.5))
+            log_h2 = log_h2 + step_h
+    h = torch.exp(0.5 * log_h2).clamp_min(1e-6)
+    # Per-point excess support relative to a random permutation of this chart:
+    # well-supported points refine freely while Morton seam points stay anchored.
+    edge_mass = q.gather(2, idx).mean(2, keepdim=True)
+    excess = (edge_mass * (size - 1) / count - 1.0).clamp_min_(0.0)
     tether = (k / size) / (excess.square() + k / size)
     del d2, q
 
@@ -134,6 +143,13 @@ def _solve(x, y, k, steps):
             from ._charts_cuda import optimize_cuda_3d
             if optimize_cuda_3d(z, idx, weights, steps):
                 return z + center
+        elif 4 <= z.size(2) <= 32:
+            from ._charts_cuda import optimize_cuda_nd
+            if optimize_cuda_nd(z, idx, weights, steps):
+                return z + center
+    if not y.is_cuda and z.size(2) in (2, 3) and z.dtype == torch.float32:
+        from ._cpu import optimize_cpu_charts
+        return optimize_cpu_charts(z, idx, weights, steps) + center
     return _optimize(z, idx, weights, steps) + center
 
 
@@ -173,15 +189,14 @@ def refine(x, y, k, steps, device, mean, scale, metric="euclidean"):
         if out_dim == 3:
             rotations = torch.as_tensor(np.stack([rz, rx, ry], axis=0), device=device, dtype=host_y.dtype)
         else:
-            mats = []
-            for r3 in (rz, rx, ry):
-                m_rot = np.eye(out_dim, dtype=np.float32)
-                m_rot[:3, :3] = r3
-                mats.append(m_rot)
+            # Deterministic Haar orthogonal views across all d axes so every coordinate
+            # participates evenly in the 3D Morton Z-order partitions.
+            rng_q = np.random.default_rng(out_dim)
+            mats = [np.linalg.qr(rng_q.normal(size=(out_dim, out_dim)))[0].astype(np.float32) for _ in range(3)]
             rotations = torch.as_tensor(np.stack(mats, axis=0), device=device, dtype=host_y.dtype)
     # A partial last chart borrows context from its left neighbor, but
     # updates only its own rows. No padding or duplicate points in a chart.
-    limit = (128 if device.type == "cuda" else 4) * size
+    limit = ((128 if out_dim <= 3 else (64 if out_dim <= 32 else 16)) if device.type == "cuda" else 4) * size
     full = n // size * size
     for start in range(0, full, limit):
         ids = order[start:min(start + limit, full)]
@@ -209,3 +224,65 @@ def _refine_group(x, y, shift, scale, k, steps, size, rotations, device, metric=
         updated = _solve(u[order].view(-1, size, u.shape[1]), v[order].view(-1, size, out_dim), k, steps)
         v[order] = updated.view(-1, out_dim)
     return v.cpu()
+
+
+@torch.no_grad()
+def refine_on_device(u: torch.Tensor, v: torch.Tensor, k: int, steps: int, *, chart_width: int | None = None) -> torch.Tensor:
+    """Zero-copy on-device overlapping Morton local chart refinement for already-normalized X_t and Y_t."""
+    n = len(u)
+    width = _WIDTH if chart_width is None else int(chart_width)
+    size = min(width, n)
+    k = min(k, size - 1)
+    if size < 4 or steps <= 0:
+        return v
+    dev = v.device
+    out_dim = v.shape[1]
+    if out_dim == 2:
+        c, s = np.cos(np.pi / 8), np.sin(np.pi / 8)
+        rotations = torch.tensor(
+            [[[1.0, 1.0], [-1.0, 1.0]], [[c, s], [-s, c]], [[c, -s], [s, c]]],
+            device=dev, dtype=v.dtype,
+        )
+    elif out_dim == 3:
+        a = np.cos(np.pi / 4)
+        rz = np.array([[a, -a, 0.0], [a, a, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+        rx = np.array([[1.0, 0.0, 0.0], [0.0, a, -a], [0.0, a, a]], dtype=np.float32)
+        ry = np.array([[a, 0.0, a], [0.0, 1.0, 0.0], [-a, 0.0, a]], dtype=np.float32)
+        rotations = torch.as_tensor(np.stack([rz, rx, ry], axis=0), device=dev, dtype=v.dtype)
+    else:
+        rng_q = np.random.default_rng(out_dim)
+        mats = [np.linalg.qr(rng_q.normal(size=(out_dim, out_dim)))[0].astype(np.float32) for _ in range(3)]
+        rotations = torch.as_tensor(np.stack(mats, axis=0), device=dev, dtype=v.dtype)
+
+    has_cuda_kernel = False
+    if dev.type == "cuda" and out_dim <= 32:
+        try:
+            from cuda.bindings import driver as _drv  # noqa: F401
+            has_cuda_kernel = True
+        except ImportError:
+            has_cuda_kernel = False
+    if dev.type == "cuda":
+        if has_cuda_kernel:
+            max_groups = 128 if out_dim <= 3 else 32
+        else:
+            # Portable PyTorch fallback materializes (G, size, size, out_dim): bound VRAM < 1.5 GB
+            max_groups = max(1, min(16, int(24 // max(1, out_dim))))
+    else:
+        max_groups = 16
+    limit = max_groups * size
+
+    full = (n // size) * size
+    out = v.clone()
+    # Pass 0 + 3 rotated Morton passes directly on device (zero PCIe copy, chunked for bounded VRAM!)
+    for rot in (None, rotations[0], rotations[1], rotations[2]):
+        keys = _morton(out if rot is None else (out @ rot))
+        order = keys.argsort(stable=True)
+        for start in range(0, full, limit):
+            ids = order[start:min(start + limit, full)]
+            upd = _solve(u[ids].view(-1, size, u.shape[1]), out[ids].view(-1, size, out_dim), k, steps)
+            out[ids] = upd.view(-1, out_dim)
+        if full < n:
+            ids = order[-size:]
+            tail = _solve(u[ids].view(1, size, u.shape[1]), out[ids].view(1, size, out_dim), k, steps).view(size, out_dim)
+            out[order[full:]] = tail[full - n:]
+    return out - out.mean(dim=0, keepdim=True)

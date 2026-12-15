@@ -219,7 +219,7 @@ def compute_developable_macro_metric(
     N, k = knn_idx.shape
     D_amb = _pairdist(mac_centroids.detach().double().cpu().numpy())
     alpha_patch = np.zeros(M)
-    diag = {"alpha_geo": 0.0, "components": [], "denoised": False}
+    diag = {"alpha_geo": 0.0, "components": [], "denoised": False, "unresolved_retry": False}
 
     def finish(D):
         mass = np.maximum(lm_mass.detach().double().cpu().numpy(), 0.0)
@@ -258,6 +258,7 @@ def compute_developable_macro_metric(
             A_d, c_d, cnt_d = _denoised_graph(X, knn_idx, mac_assign, M)
         diag["denoised"] = True
         len_d = _pairdist(c_d)
+        unresolved = False
         for ii in retry:
             ii = ii[cnt_d[ii] > 0]
             nsub, sl = connected_components(csr_matrix(A_d[np.ix_(ii, ii)]), directed=False)
@@ -274,6 +275,9 @@ def compute_developable_macro_metric(
                 alpha_patch[jj] = a
                 D[sub] = (1.0 - a) * D_amb[sub] + a * Dc
                 charted.append(jj)
+            else:
+                unresolved = True
+        diag["unresolved_retry"] = unresolved
 
     # Between components: ambient distance plus the length each side gained by unrolling,
     # measured from the patch that faces the other component.

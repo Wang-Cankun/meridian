@@ -170,3 +170,76 @@ def test_3d_metric_precomputed_anndata_and_megascale(tmp_path):
     for bad in (0, 1, -3, True, 2.5):
         with pytest.raises(ValueError):
             MERIDIAN(n_components=bad)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("dim", [6, 10, 16])
+def test_fused_nd_chart_kernel_matches_reference(dim):
+    from meridian._charts_cuda import optimize_cuda_nd
+
+    gen = torch.Generator().manual_seed(77 + dim)
+    x = torch.randn(2, 1024, max(16, dim), generator=gen).cuda()
+    y = x[:, :, :dim].contiguous()
+    y -= y.mean(1, keepdim=True)
+    idx, weights = _graph(x, 15)
+    expected = _optimize(y, idx, weights, 3)
+    actual = y.clone()
+    if not optimize_cuda_nd(actual, idx, weights, 3):
+        pytest.skip("optional CUDA bindings unavailable")
+    assert torch.mean(torch.abs(actual - y)) > 1e-3
+    assert torch.mean(torch.abs(actual - expected)) < 1e-4
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-4)
+
+
+def test_megascale_10d_refinement_and_zero_drift_transform(tmp_path):
+    X, _ = _make_clusters(n_clusters=5, pts_per=180, d=18, seed=61)
+    m = MERIDIAN(n_components=10, seed=42, device="cpu", n_ivf=24, n_macro=12, n_epochs=30)
+    fit_meridian_megascale(m, X, atlas_size=300, n_polish_epochs=6, chunk_size=300)
+    assert m.embedding_.shape == (len(X), 10) and np.isfinite(m.embedding_).all()
+    Y0 = m.embedding_.copy()
+    Yq = m.transform(X[:20])
+    assert Yq.shape == (20, 10) and np.isfinite(Yq).all()
+    assert np.array_equal(m.embedding_, Y0)
+    p = tmp_path / "mega10d.meridian"
+    m.save(str(p))
+    m_ld = MERIDIAN.load(str(p))
+    np.testing.assert_allclose(m_ld.transform(X[:20]), Yq, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_parseval_symmetry_fft_matches_explicit():
+    from meridian.primitives import fft_cauchy_repulsion_2d
+
+    gen = torch.Generator().manual_seed(733)
+    y2 = torch.randn((3000, 2), generator=gen).cuda()
+    y2[42] *= 50.0
+    mass = (0.2 + torch.rand(len(y2), generator=gen)).cuda()
+    for core, m in ((True, mass), (False, None)):
+        ref, z_ref, _ = fft_cauchy_repulsion_2d(y2, grid_size=128, beta_rep=0.3, mass_pt=m, core=core, return_grid=True)
+        got, z_got = fft_cauchy_repulsion_2d(y2, grid_size=128, beta_rep=0.3, mass_pt=m, core=core, return_grid=False)
+        z_v = float(z_got.item()) if isinstance(z_got, torch.Tensor) else float(z_got)
+        assert abs(z_v - z_ref) / z_ref < 5e-6
+        assert float(torch.norm(got - ref) / torch.norm(ref)) < 5e-6
+
+    y3 = torch.randn((3000, 3), generator=gen).cuda()
+    y3[42] *= 50.0
+    for core, m in ((True, mass), (False, None)):
+        ref, z_ref, _ = fft_cauchy_repulsion_3d(y3, grid_size=48, beta_rep=0.3, mass_pt=m, core=core, return_grid=True)
+        got, z_got = fft_cauchy_repulsion_3d(y3, grid_size=48, beta_rep=0.3, mass_pt=m, core=core, return_grid=False)
+        assert abs(z_got - z_ref) / z_ref < 5e-6
+        assert float(torch.norm(got - ref) / torch.norm(ref)) < 5e-6
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_refine_on_device_bounds_vram_for_high_dim_fallback():
+    """Regression test: refine_on_device must chunk high-d PyTorch fallback to keep peak VRAM low."""
+    from meridian._charts import refine_on_device
+
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    u = torch.randn((32_768, 48), device="cuda", dtype=torch.float32)
+    v = torch.randn((32_768, 33), device="cuda", dtype=torch.float32)
+    out = refine_on_device(u, v, 15, 2)
+    peak_gb = torch.cuda.max_memory_allocated() / 1e9
+    assert out.shape == v.shape and torch.isfinite(out).all()
+    assert peak_gb < 2.0, f"refine_on_device VRAM blew up to {peak_gb:.2f} GB"

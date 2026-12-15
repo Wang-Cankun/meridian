@@ -134,7 +134,7 @@ def fit_meridian_megascale(model, X_np: np.ndarray, atlas_size: int = 200_000,
     # Release its device mirror before allocating the stable-sort workspace.
     atlas._dev_cache = None
     times.append(time.perf_counter())
-    if n_polish_epochs and y.shape[1] <= 3:
+    if n_polish_epochs:
         y = refine(X_np, y, atlas._k_eff, n_polish_epochs, dev, atlas._x_mean, atlas._x_scale, metric=metric)
         # Synchronize the frozen atlas coordinates with the post-refinement local
         # chart frame so transform() queries inherit refined fine-scale geometry

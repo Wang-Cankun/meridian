@@ -745,6 +745,8 @@ def partial_fit_meridian(
     if metric == "precomputed":
         raise NotImplementedError("partial_fit requires feature coordinates (metric='euclidean', 'cosine', or 'correlation').")
 
+    if hasattr(model, "_ensure_ivf"):
+        model._ensure_ivf()
     if not hasattr(model, "embedding_"):
         return model.fit(X_new)
 

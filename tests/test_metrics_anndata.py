@@ -273,3 +273,33 @@ def test_embed_anndata_real_and_ducktyped(tmp_path):
     duck = _Duck(X[:60])
     embed_anndata(duck, n_epochs=30, seed=42, device="cpu")
     assert duck.obsm["X_meridian"].shape == (60, 2)
+
+
+def test_precomputed_empty_query_row_is_novel_and_open_space():
+    rng = np.random.default_rng(2026)
+    centers = rng.normal(0.0, 5.0, size=(4, 10))
+    X = np.vstack([centers[c] + 0.5 * rng.normal(size=(60, 10)) for c in range(4)]).astype(np.float32)
+    G = kneighbors_graph(X, n_neighbors=12, mode="distance", include_self=False).tocsr()
+    m = MERIDIAN(metric="precomputed", n_neighbors=12, n_epochs=50, seed=42, device="cpu").fit(G)
+
+    # Sparse CSR query: row 0 is in-distribution, row 1 is completely empty (zero edges)
+    q_sparse = sparse.vstack([G[5:6], sparse.csr_matrix((1, len(X)), dtype=np.float32)]).tocsr()
+    out_sp = m.transform_with_diagnostics(q_sparse, compute_ift=False)
+    for k_name in ("Y", "novelty", "in_dist_support", "distortion_kl"):
+        assert np.isfinite(out_sp[k_name]).all()
+    assert out_sp["in_dist_support"][1] == 0.0
+    assert out_sp["novelty"][1] > out_sp["novelty"][0]
+    assert out_sp["novelty"][1] > float(m._ood_state["null"][-1].item())
+    # Must NOT collapse onto reference row 0
+    assert np.linalg.norm(out_sp["Y"][1] - m.embedding_[0]) > 1.0
+    # Must sit strictly outside the reference cloud radius
+    y_mean = m.embedding_.mean(0)
+    y_rad = np.linalg.norm(m.embedding_ - y_mean, axis=1).max()
+    assert np.linalg.norm(out_sp["Y"][1] - y_mean) > y_rad
+
+    # Dense all-inf query row behaves identically to sparse empty row
+    q_dense = np.full((1, len(X)), np.inf, dtype=np.float32)
+    out_dn = m.transform_with_diagnostics(q_dense, compute_ift=False)
+    assert out_dn["in_dist_support"][0] == 0.0
+    np.testing.assert_allclose(out_dn["Y"][0], out_sp["Y"][1], atol=1e-5)
+    np.testing.assert_allclose(out_dn["novelty"][0], out_sp["novelty"][1], atol=1e-5)

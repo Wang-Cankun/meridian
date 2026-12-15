@@ -399,3 +399,52 @@ def test_edge_case_regressions():
     d_clean, _ = _intrinsic_dim_w2d(torch.topk(D_clean, k=16, dim=1, largest=False).values[:, 1:])
     d_dup, w_dup = _intrinsic_dim_w2d(torch.topk(D_dup, k=16, dim=1, largest=False).values[:, 1:])
     assert d_dup > 6.0 and w_dup < 0.1 and abs(d_dup - d_clean) / d_clean < 0.25
+
+
+def test_adaptive_patch_resolution_unrolls_tall_5x_sheet():
+    """Tall 5x aspect-ratio coiled sheet unrolls cleanly under default MERIDIAN() while sphere stays alpha=0."""
+    from scipy.stats import spearmanr
+    from sklearn.datasets import make_swiss_roll
+
+    X, t = make_swiss_roll(n_samples=15000, noise=0.05, random_state=0)
+    X[:, 1] *= 5.0
+    X = X.astype(np.float32)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    m = MERIDIAN(seed=42, device=dev).fit(X)
+    assert m.alpha_geo_ > 0.5, f"Tall 5x sheet did not unroll: alpha_geo_={m.alpha_geo_}"
+    Yc = m.embedding_ - m.embedding_.mean(0, keepdims=True)
+    best_sp = max(
+        abs(float(spearmanr(Yc[:, 0] * np.cos(a) + Yc[:, 1] * np.sin(a), t).statistic))
+        for a in np.linspace(0, np.pi, 90, endpoint=False)
+    )
+    assert best_sp >= 0.98, f"Tall 5x sheet Spearman too low: {best_sp:.4f}"
+
+    # Non-sheet curved control (sphere) must stay strictly alpha_geo_ == 0.0
+    rng = np.random.default_rng(0)
+    v = rng.normal(size=(4000, 3)).astype(np.float32)
+    v /= np.linalg.norm(v, axis=1, keepdims=True)
+    ms = MERIDIAN(seed=42, device=dev).fit(v)
+    assert ms.alpha_geo_ == 0.0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_fft_cauchy_repulsion_2d_cuda_thread_safe():
+    """Regression test: concurrent GPU calls to fft_cauchy_repulsion_2d must not share a density buffer."""
+    from concurrent.futures import ThreadPoolExecutor
+    from meridian.primitives import fft_cauchy_repulsion_2d
+
+    ys = [torch.randn((2048, 2), generator=torch.Generator().manual_seed(10 + t)).cuda() for t in range(4)]
+    refs = [fft_cauchy_repulsion_2d(y, grid_size=64, beta_rep=0.25, core=True)[0].clone() for y in ys]
+
+    def worker(t):
+        y = ys[t]
+        ref = refs[t]
+        for _ in range(40):
+            got, _ = fft_cauchy_repulsion_2d(y, grid_size=64, beta_rep=0.25, core=True)
+            if float(torch.norm(got - ref) / torch.norm(ref)) > 1e-4:
+                return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(worker, range(4)))
+    assert all(results), f"Concurrent GPU fft_cauchy_repulsion_2d thread race detected: {results}"

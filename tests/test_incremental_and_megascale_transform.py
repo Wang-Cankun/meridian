@@ -231,3 +231,35 @@ def test_megascale_sharp_transform_handles_exact_and_near_duplicates():
     m._dev_cache = None
     Y_mid_7x = m.transform(X_mid)
     np.testing.assert_allclose(Y_mid_7x, Y_mid * 7.0, rtol=1e-4, atol=1e-4)
+
+
+def test_sharp_projection_tight_cluster_ignores_far_outlier():
+    """Regression test: a distant neighbor must not mask tight-cluster spacing in sharp Weiszfeld h2."""
+    from meridian.ood import fit_ood_state, place_queries_with_diagnostics
+
+    # 10 reference points: 8 tightly clustered near [50, 80] (spacing ~0.01), 2 far away near [-50, -80]
+    rng = np.random.default_rng(7)
+    Y_ref = np.vstack([
+        np.array([[50.0, 80.0]]) + 0.005 * rng.normal(size=(8, 2)),
+        np.array([[-50.0, -80.0], [-50.1, -80.1]]),
+    ]).astype(np.float32)
+    # Build dummy ood_state and dev_state with atlas_sharp=True
+    ref_idx = torch.arange(10).unsqueeze(0).expand(10, 10)[:, :5].clone()
+    ref_d = torch.full((10, 5), 0.5, dtype=torch.float32)
+    ood_st = fit_ood_state(ref_idx, ref_d)
+    dev_st = {
+        "Y_ref": torch.from_numpy(Y_ref),
+        "X_ref": None,
+        "Z_ref": torch.zeros((2, 2)),
+        "m_tilde": torch.ones(2),
+        "sigma_ref": torch.ones(10),
+        "shift_ref": torch.zeros((10, 2)),
+        "patch_size": 5.0,
+        "atlas_sharp": True,
+    }
+    # Query has 4 tight neighbors (indices 0..3) and 1 far outlier (index 8)
+    q_idx = torch.tensor([[0, 1, 2, 3, 8]], dtype=torch.long)
+    q_d = torch.tensor([[0.10, 0.12, 0.13, 0.14, 0.18]], dtype=torch.float32)
+    out = place_queries_with_diagnostics(None, q_idx, q_d, dev_st, ood_st, 1.0, 1.0, return_diagnostics=False)
+    y_q = out["Y"][0].numpy()
+    assert np.linalg.norm(y_q - np.array([50.0, 80.0])) < 0.05, f"Outlier dragged query to {y_q}"
