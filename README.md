@@ -9,7 +9,7 @@
 
 https://github.com/user-attachments/assets/e0ce1ad6-e28f-4232-8fa7-b83f8a99a421
 
-*MERIDIAN — The Other Tusk (4:48 explainer; [full 1080p60 master MP4](https://github.com/openevidence/meridian/releases/download/v0.6.0/MERIDIAN_explainer_1080p60.mp4)).*
+*MERIDIAN v0.4.0 — The Other Tusk (4:49 explainer; [full 1080p60 master MP4](https://github.com/openevidence/meridian/releases/download/v0.6.0/MERIDIAN_v040_explainer_1080p60.mp4)).*
 
 
 ```bash
