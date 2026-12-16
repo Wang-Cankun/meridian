@@ -5,11 +5,11 @@ import torch
 
 from ._cuda import launch
 
-# One thread per point, one block per 1024-point chart. Positions, gradients
+# One thread per point, one block per 512-point chart. Positions, gradients
 # and the reduction scratch stay in shared memory across solver iterations.
 # Only the sparse graph and the map are read from global memory.
 _SOURCE = r"""
-constexpr int N = 1024;
+constexpr int N = 512;
 
 __device__ float average(float value, float* scratch) {
     const int i = threadIdx.x;
@@ -116,7 +116,7 @@ extern "C" __global__ __launch_bounds__(N) void chart(
 
 
 _SOURCE_3D = r"""
-constexpr int N = 1024;
+constexpr int N = 512;
 
 __device__ float average3(float value, float* scratch) {
     const int i = threadIdx.x;
@@ -226,7 +226,7 @@ extern "C" __global__ __launch_bounds__(N) void chart3d(
 
 
 _SOURCE_ND_TEMPLATE = r"""
-constexpr int N = 1024;
+constexpr int N = 512;
 constexpr int D = __DIM__;
 constexpr int TILE = 32;
 
@@ -418,18 +418,22 @@ extern "C" __global__ __launch_bounds__(N) void chart_nd(
 
 def optimize_cuda(z, idx, weights, steps):
     """Run in-place on the current PyTorch stream if CUDA bindings are present."""
-    assert z.shape[1:] == (1024, 2) and idx.shape == weights.shape
+    if z.shape[1:] != (512, 2):
+        return False
+    assert idx.shape == weights.shape
     assert idx.dtype == torch.int64 and z.dtype == weights.dtype == torch.float32
     return launch(_SOURCE, b"chart", (z, idx, weights), (idx.shape[-1], steps),
-                  len(z), 1024, fast_math=True)
+                  len(z), 512, fast_math=True)
 
 
 def optimize_cuda_3d(z, idx, weights, steps):
     """Run 3D fused chart optimization in-place on CUDA if bindings are present."""
-    assert z.shape[1:] == (1024, 3) and idx.shape == weights.shape
+    if z.shape[1:] != (512, 3):
+        return False
+    assert idx.shape == weights.shape
     assert idx.dtype == torch.int64 and z.dtype == weights.dtype == torch.float32
     return launch(_SOURCE_3D, b"chart3d", (z, idx, weights), (idx.shape[-1], steps),
-                  len(z), 1024, fast_math=True)
+                  len(z), 512, fast_math=True)
 
 
 def optimize_cuda_nd(z, idx, weights, steps):
@@ -437,10 +441,12 @@ def optimize_cuda_nd(z, idx, weights, steps):
     d = int(z.shape[2])
     if not (4 <= d <= 32):
         return False
-    assert z.shape[1] == 1024 and idx.shape == weights.shape
+    if z.shape[1] != 512:
+        return False
+    assert idx.shape == weights.shape
     assert idx.dtype == torch.int64 and z.dtype == weights.dtype == torch.float32
     work_cur = torch.empty_like(z)
     work_rev = torch.empty_like(z)
     src = _SOURCE_ND_TEMPLATE.replace("__DIM__", str(d))
     return launch(src, b"chart_nd", (z, work_cur, work_rev, idx, weights), (idx.shape[-1], steps),
-                  len(z), 1024, fast_math=True)
+                  len(z), 512, fast_math=True)

@@ -116,7 +116,7 @@ def test_fused_chart_matches_reference_update():
     from meridian._charts_cuda import optimize_cuda
 
     gen = torch.Generator().manual_seed(77)
-    x = torch.randn(2, 1024, 12, generator=gen).cuda()
+    x = torch.randn(2, 512, 12, generator=gen).cuda()
     y = x[:, :, :2].contiguous()
     y -= y.mean(1, keepdim=True)
     idx, weights = _graph(x, 15)

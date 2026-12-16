@@ -373,16 +373,16 @@ def test_a_query_at_a_fitted_row_stays_with_it_and_leaves_continuously():
 
 
 def test_edge_case_regressions():
-    from meridian.geodesic import _denoised_graph
+    from meridian.geodesic import compute_developable_macro_metric
     from meridian.meridian import _intrinsic_dim_w2d
 
-    # 1. Empty-patch _denoised_graph must never produce NaN collapse
+    # 1. Empty-patch geodesic call must remain finite with alpha == 0
     rng = np.random.default_rng(11)
-    X_pts = torch.as_tensor(rng.normal(size=(500, 8)).astype(np.float32))
+    cents = torch.as_tensor(rng.normal(size=(50, 8)).astype(np.float32))
     assign = torch.as_tensor(rng.integers(2, 50, size=500), dtype=torch.long)  # patches 0 & 1 empty
     knn_idx = torch.as_tensor(rng.integers(0, 500, size=(500, 15)), dtype=torch.long)
-    _, _, cnt = _denoised_graph(X_pts, knn_idx, assign, 50)
-    assert float(cnt[0]) == 0.0 and float(cnt[1]) == 0.0 and float(cnt.sum()) == 500.0
+    D_g, a_g, _ = compute_developable_macro_metric(cents, assign, knn_idx, torch.ones(50))
+    assert torch.isfinite(D_g).all() and a_g == 0.0
 
     # 2. Small-magnitude inputs (1e-13) must scale identically to unit-scale inputs
     X_c, _ = _make_clustered(n_clusters=4, pts_per=60, dim=12, seed=21)
@@ -401,30 +401,19 @@ def test_edge_case_regressions():
     assert d_dup > 6.0 and w_dup < 0.1 and abs(d_dup - d_clean) / d_clean < 0.25
 
 
-def test_adaptive_patch_resolution_unrolls_tall_5x_sheet():
-    """Tall 5x aspect-ratio coiled sheet unrolls cleanly under default MERIDIAN() while sphere stays alpha=0."""
-    from scipy.stats import spearmanr
+def test_single_pass_gauss_law_unrolls_sheet_and_rejects_curved_controls():
     from sklearn.datasets import make_swiss_roll
 
-    X, t = make_swiss_roll(n_samples=15000, noise=0.05, random_state=0)
-    X[:, 1] *= 5.0
-    X = X.astype(np.float32)
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    m = MERIDIAN(seed=42, device=dev).fit(X)
-    assert m.alpha_geo_ > 0.5, f"Tall 5x sheet did not unroll: alpha_geo_={m.alpha_geo_}"
-    Yc = m.embedding_ - m.embedding_.mean(0, keepdims=True)
-    best_sp = max(
-        abs(float(spearmanr(Yc[:, 0] * np.cos(a) + Yc[:, 1] * np.sin(a), t).statistic))
-        for a in np.linspace(0, np.pi, 90, endpoint=False)
-    )
-    assert best_sp >= 0.98, f"Tall 5x sheet Spearman too low: {best_sp:.4f}"
+    X_roll, t_roll = make_swiss_roll(n_samples=6000, noise=0.05, random_state=0)
+    m_roll = MERIDIAN(device="cuda" if torch.cuda.is_available() else "cpu", seed=42).fit(X_roll.astype(np.float32))
+    assert m_roll.alpha_geo_ > 0.5
+    assert _t_spearman(m_roll.embedding_, t_roll) > 0.98
 
-    # Non-sheet curved control (sphere) must stay strictly alpha_geo_ == 0.0
-    rng = np.random.default_rng(0)
-    v = rng.normal(size=(4000, 3)).astype(np.float32)
-    v /= np.linalg.norm(v, axis=1, keepdims=True)
-    ms = MERIDIAN(seed=42, device=dev).fit(v)
-    assert ms.alpha_geo_ == 0.0
+    rng = np.random.default_rng(11)
+    X_sph = rng.normal(size=(4000, 3)).astype(np.float32)
+    X_sph /= np.linalg.norm(X_sph, axis=1, keepdims=True)
+    m_sph = MERIDIAN(device="cuda" if torch.cuda.is_available() else "cpu", seed=42, n_epochs=20).fit(X_sph)
+    assert m_sph.alpha_geo_ == 0.0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

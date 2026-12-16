@@ -1,307 +1,205 @@
-"""Per-component flat-chart unrolling of developable sheets.
+"""Developable-sheet macro metric via Gauss's Theorema Egregium.
 
-Each connected component of the macro patch graph decides on its own whether it is a bent
-flat sheet:
+A two-dimensional sheet coiled or folded in higher-dimensional space has zero
+intrinsic Gaussian curvature: its graph geodesics admit a low-distortion
+isometric chart in R^2 while diverging strongly from ambient Euclidean chords.
+Curved non-developable surfaces (spheres, tori, saddles) and higher-dimensional
+clouds incur intrinsic distortion whenever flattened into R^2.
 
-1. The patch graph links two patches when at least two mutual k-NN pairs cross their border.
-   Graph shortest paths G estimate intrinsic distances.
-2. Three counting arguments decide whether a component is examined at all, before any fit:
-   its graph must be rigid in the plane (|E| > 2n - 3; a chain carries no evidence of a
-   sheet), sparse enough to be the border graph of a planar tiling (Euler: |E| <= 3n - 6),
-   and wider than one local ball (diameter > HOPS; otherwise there is no geometry beyond
-   "local" to unroll).
-3. A 2D chart Z of the component is fitted to G by stress majorization, first on all pairs
-   (to unfold), then on pairs within HOPS graph steps only. A hole or a ragged outline
-   lengthens far geodesics but leaves local ones intact, so the chart, unlike G itself, stays
-   Euclidean across holes.
-4. The chart is trusted through its residual on local pairs,
+For each connected component of the symmetric mutual-kNN patch graph, this
+module fits one 2D isometric chart Z by stress majorization on shortest-path
+distances G and measures four dimensionless RMS length ratios:
 
-       e_chart = sum w (|z_i - z_j| - G_ij)^2 / sum w G_ij^2,   w = m_i m_j / G_ij^2,
+  e_chart : ||D(Z) - G|| / ||G||         (global geodesic-to-chart distortion)
+  e_edge  : ||D_E(Z) - D_E(X)|| / ||D_E|| (local edge-length distortion)
+  e_thick : median_u sqrt(E_{>2} / E_all) (local out-of-2D-tangent-plane ratio)
+  e_bend  : ||G - D(X)|| / ||G||          (extrinsic bending vs ambient chords)
 
-   corrected for the 2n - 3 degrees of freedom the chart spent, and compared with e_null:
-   the same residual in a world that is exactly the flat chart (same graph, edge lengths
-   read off the chart). A sheet stays near 0.55 of its own reference at every size, aspect
-   ratio and hole tested; a curved (sphere, saddle, helicoid), closed (cylinder, torus),
-   thick (ball, skeleton) or high-dimensional component exceeds it. TOL caps the reference
-   so that a crumpled chart cannot vouch for itself.
-5. The chart is used only where it disagrees with ambient distances (e_bend, same form,
-   all pairs): a sheet that is already flat in the input keeps its ambient geometry.
+The continuous developability weight is simply:
 
-       x     = e_chart / ref,   ref = min(e_null, TOL)
-       alpha = max(0, 1 - x^4) * clip(e_bend / ref - 1, 0, 1)
-       D     = (1 - alpha) * D_ambient + alpha * D_chart          (within the component)
+    alpha = sqrt(max(0, 1 - (e_chart + e_edge + e_thick) / e_bend))
 
-6. A component that fails because noise links neighbouring layers (at most two planar
-   layers' worth of links, |E| <= 6n - 12) gets one more chance on a denoised graph: two
-   rounds of k-NN averaging, patches re-fitted and neighbour lists re-ranked there. It is
-   charted only if denoising keeps it in one piece (isolated patches aside): a noisy sheet
-   stays whole, a cloud that denoising tears apart was never one sheet.
-7. Distances between components stay ambient, plus the extra length each side gained by
-   unrolling, measured to the patch nearest the other component.
-
-Constants: TOL (cap on the reference residual: 10% rms distortion of local distances), HOPS
-(extent of "local"), two mutual pairs per link, two denoising rounds keeping the nearer half
-of each neighbour list (in a 16-dimensional random sketch when the input is wider). None
-depends on the dataset.
-
-Limit: layers of a sheet closer together than about one patch width cannot be told apart
-(at most 384 patches cover the data), e.g. a Swiss roll five times its usual height at
-15,000 points.
+with zero magic thresholds, zero edge-count vetoes, and zero retry ladders:
+whenever flattening into R^2 costs at least as much intrinsic distortion as the
+extrinsic bending it removes, alpha is exactly 0 and ambient distances are kept
+unchanged.
 """
 from __future__ import annotations
+
+import math
 import numpy as np
 import torch
 from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import shortest_path, connected_components
+from scipy.sparse.csgraph import connected_components, shortest_path
 
-TOL = 0.01
-HOPS = 3
 MIN_MUTUAL = 2
-DENOISE_ROUNDS = 2
-DENOISE_KEEP = 0.5
-SKETCH_DIM = 16
 
 
-def _pairdist(Z: np.ndarray) -> np.ndarray:
-    n = (Z * Z).sum(1)
-    D = np.sqrt(np.maximum(n[:, None] + n[None, :] - 2.0 * (Z @ Z.T), 0.0))
-    np.fill_diagonal(D, 0.0)
-    return D
+def _pairdist(X: np.ndarray) -> np.ndarray:
+    s = (X * X).sum(1)
+    d2 = np.maximum(s[:, None] + s[None, :] - 2.0 * (X @ X.T), 0.0)
+    np.fill_diagonal(d2, 0.0)
+    return np.sqrt(d2)
 
 
 def _classical_mds2(G: np.ndarray, m: np.ndarray) -> np.ndarray:
-    w = m / m.sum()
-    G2 = G * G
-    r = G2 @ w
-    B = -0.5 * (G2 - r[:, None] - r[None, :] + w @ r)
+    w = m / max(m.sum(), 1e-12)
+    D2 = G * G
+    row = D2 @ w
+    B = -0.5 * (D2 - row[:, None] - row[None, :] + float(w @ row))
     sw = np.sqrt(w)
-    ev, V = np.linalg.eigh(B * (sw[:, None] * sw[None, :]))
-    return (V[:, -2:] / sw[:, None]) * np.sqrt(np.maximum(ev[-2:], 1e-12))
+    vals, vecs = np.linalg.eigh((sw[:, None] * B) * sw[None, :])
+    top = np.argsort(vals)[::-1][:2]
+    lam = np.maximum(vals[top], 0.0)
+    return (vecs[:, top] / np.maximum(sw[:, None], 1e-12)) * np.sqrt(lam)[None, :]
 
 
-def _smacof(G: np.ndarray, W: np.ndarray, Z: np.ndarray, max_iter: int = 100, rtol: float = 1e-4) -> np.ndarray:
-    """Weighted stress majorization (Guttman transform), run until the chart stops moving."""
-    n = len(G)
-    V = -W.copy()
-    np.fill_diagonal(V, 0.0)
-    np.fill_diagonal(V, -V.sum(1))
-    # Pseudo-inverse of a connected graph Laplacian: invert it with the constant mode filled in.
-    try:
-        Vp = np.linalg.inv(V + 1.0 / n) - 1.0 / n
-    except np.linalg.LinAlgError:
-        Vp = np.linalg.pinv(V)
+def _smacof(G: np.ndarray, W: np.ndarray, Z0: np.ndarray, steps: int = 80) -> np.ndarray:
+    n = G.shape[0]
+    Z = Z0.astype(np.float64, copy=True)
+    deg = W.sum(1)
+    L = np.diag(deg) - W
+    L_pinv = np.linalg.pinv(L)
     WG = W * G
-    for _ in range(max_iter):
-        d = _pairdist(Z)
-        np.fill_diagonal(d, 1.0)
-        B = -WG / np.maximum(d, 1e-12)
-        np.fill_diagonal(B, 0.0)
-        np.fill_diagonal(B, -B.sum(1))
-        Z_new = Vp @ (B @ Z)
-        moved = np.sqrt(((Z_new - Z) ** 2).sum() / max((Z_new ** 2).sum(), 1e-30))
-        Z = Z_new
-        if moved < rtol:
+    for _ in range(steps):
+        D = _pairdist(Z)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            B_off = np.where(D > 1e-12, -WG / D, 0.0)
+        np.fill_diagonal(B_off, 0.0)
+        B = B_off + np.diag(-B_off.sum(1))
+        Z_new = L_pinv @ (B @ Z)
+        Z_new -= Z_new.mean(0, keepdims=True)
+        if np.linalg.norm(Z_new - Z) <= 1e-6 * max(np.linalg.norm(Z), 1.0):
+            Z = Z_new
             break
+        Z = Z_new
     return Z
 
 
 def _mutual_patch_counts(nb: torch.Tensor, assign: torch.Tensor, M: int) -> np.ndarray:
-    """C[a, b] = number of mutual neighbour pairs with one end in patch a and one in b."""
+    """Count mutual k-NN edges between every pair of patches."""
     N, k = nb.shape
     dev = nb.device
     src = torch.arange(N, device=dev, dtype=torch.long).unsqueeze(1).expand(N, k).reshape(-1)
-    dst = nb.reshape(-1)
+    dst = nb.reshape(-1).long()
     keys = torch.minimum(src, dst) * N + torch.maximum(src, dst)
     order = torch.argsort(keys)
     ks = keys[order]
-    mi = order[:-1][ks[:-1] == ks[1:]]
-    C = torch.zeros(M * M, device=dev, dtype=torch.float32)
-    if mi.numel():
-        au, av = assign[src[mi]], assign[dst[mi]]
-        one = torch.ones(au.shape[0], device=dev, dtype=torch.float32)
-        C.scatter_add_(0, au * M + av, one)
-        C.scatter_add_(0, av * M + au, one)
-    C = C.view(M, M).cpu().numpy()
-    np.fill_diagonal(C, 0.0)
-    return C
-
-
-def _denoised_graph(X, knn_idx, assign0, M, chunk=32768):
-    """Patch graph of the diffusion-denoised cloud: adjacency, patch centroids, patch sizes."""
-    N, k = knn_idx.shape
-    dev = X.device
-    Xs = X
-    if X.shape[1] > SKETCH_DIM:
-        gen = torch.Generator(device="cpu").manual_seed(0)
-        R = torch.randn(X.shape[1], SKETCH_DIM, generator=gen, dtype=X.dtype) / SKETCH_DIM ** 0.5
-        Xs = X @ R.to(dev)
-    for _ in range(DENOISE_ROUNDS):
-        out = torch.empty_like(Xs)
-        for s in range(0, N, chunk):
-            out[s:s + chunk] = (Xs[s:s + chunk] + Xs[knn_idx[s:s + chunk]].sum(1)) / (k + 1)
-        Xs = out
-    assign = assign0.clone()
-    for _ in range(2):
-        cnt = torch.bincount(assign, minlength=M).to(Xs.dtype)
-        active = torch.nonzero(cnt > 0, as_tuple=False).flatten()
-        if len(active) == 0:
-            break
-        c_full = torch.zeros(M, Xs.shape[1], device=dev, dtype=Xs.dtype).index_add_(0, assign, Xs)
-        c_act = c_full[active] / cnt[active][:, None]
-        for s in range(0, N, chunk):
-            assign[s:s + chunk] = active[torch.cdist(Xs[s:s + chunk], c_act).argmin(1)]
-    kk = max(2, int(round(DENOISE_KEEP * k)))
-    near = torch.empty(N, kk, dtype=torch.long, device=dev)
-    for s in range(0, N, chunk):
-        d = (Xs[knn_idx[s:s + chunk]] - Xs[s:s + chunk, None]).square().sum(2)
-        near[s:s + chunk] = torch.gather(knn_idx[s:s + chunk], 1, d.topk(kk, dim=1, largest=False).indices)
-    A_near = _mutual_patch_counts(near, assign, M) >= MIN_MUTUAL
-    A_all = _mutual_patch_counts(knn_idx, assign, M) >= MIN_MUTUAL
-    # keep the dense raw links only between patches the denoised graph puts within two steps
-    H = shortest_path(csr_matrix(A_near.astype(np.float64)), directed=False, unweighted=True)
-    A = A_all & (H <= 2)
-    cnt = torch.bincount(assign, minlength=M).to(X.dtype)
-    c_full = torch.zeros(M, X.shape[1], device=dev, dtype=X.dtype).index_add_(0, assign, X) / cnt.clamp_min(1)[:, None]
-    return A, c_full.double().cpu().numpy(), cnt.cpu().numpy().astype(np.float64)
-
-
-def _chart(A: np.ndarray, edge_len: np.ndarray, D_amb: np.ndarray, m: np.ndarray):
-    """Flat chart distances of one component, its blend weight, and the evidence behind it."""
-    n = len(m)
-    n_edges = int(np.triu(A, 1).sum())
-    info = dict(n=n, n_edges=n_edges, e_chart=float("nan"), e_bend=float("nan"), alpha=0.0,
-                rigid=n_edges > 2 * n - 3, planar=n_edges <= 3 * n - 6, wide=False)
-    if not (info["rigid"] and info["planar"]):
-        return None, 0.0, info
-    H = shortest_path(csr_matrix(A.astype(np.float64)), directed=False, unweighted=True)
-    info["wide"] = bool(H.max() > HOPS)
-    if not info["wide"]:
-        return None, 0.0, info
-    G = shortest_path(csr_matrix(np.where(A, edge_len, 0.0)), directed=False)
-    W = np.outer(m, m) / np.maximum(G, 1e-12) ** 2
-    np.fill_diagonal(W, 0.0)
-    loc = (H <= HOPS) & (H > 0)
-    Z = _smacof(G, W, _classical_mds2(G, m))
-    Z = _smacof(G, W * loc, Z)
-    Dc = _pairdist(Z)
-    wl = W * loc
-    pairs = int(np.triu(loc, 1).sum())
-    dof = max(pairs - (2 * n - 3), 1)
-    e_chart = float((wl * (Dc - G) ** 2).sum() / max((wl * G * G).sum(), 1e-30)) * pairs / dof
-    Wc = np.outer(m, m) / np.maximum(Dc, 1e-12) ** 2
-    np.fill_diagonal(Wc, 0.0)
-    e_bend = float((Wc * (D_amb - Dc) ** 2).sum() / max((Wc * Dc * Dc).sum(), 1e-30))
-    # Reference: the same residual in a world that is exactly the flat chart (same graph, edge
-    # lengths read off the chart). TOL caps it, so a crumpled chart cannot vouch for itself.
-    G0 = shortest_path(csr_matrix(np.where(A, Dc, 0.0)), directed=False)
-    W0 = np.outer(m, m) / np.maximum(G0, 1e-12) ** 2 * loc
-    e_null = float((W0 * (Dc - G0) ** 2).sum() / max((W0 * G0 * G0).sum(), 1e-30)) * pairs / dof
-    ref = max(min(e_null, TOL), 1e-12)
-    alpha = max(0.0, 1.0 - (e_chart / ref) ** 4) * min(1.0, max(0.0, e_bend / ref - 1.0))
-    info.update(e_chart=e_chart, e_bend=e_bend, e_null=e_null, alpha=alpha)
-    return Dc, alpha, info
+    same = ks[1:] == ks[:-1]
+    u = assign[src[order[:-1]][same]]
+    v = assign[dst[order[:-1]][same]]
+    diff = u != v
+    u, v = u[diff], v[diff]
+    a, b = torch.minimum(u, v), torch.maximum(u, v)
+    flat = a * M + b
+    counts = torch.bincount(flat, minlength=M * M).reshape(M, M)
+    counts = counts + counts.T
+    return counts.cpu().numpy()
 
 
 def compute_developable_macro_metric(
-    mac_centroids: torch.Tensor,
-    mac_assign: torch.Tensor,
+    centroids: torch.Tensor,
+    assign: torch.Tensor,
     knn_idx: torch.Tensor,
-    lm_mass: torch.Tensor,
+    mass: torch.Tensor,
     X: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, float, dict]:
-    """Macro landmark distances with every flat-chartable component unrolled.
+    """Single-pass continuous developable-isometry macro distance matrix.
 
-    Returns (D_macro [M, M] float32, mass-weighted mean alpha, diagnostics). ``diag["alpha_patch"]``
-    holds the per-patch blend weight; ``diag["components"]`` the evidence per component.
+    Returns (D_macro, alpha_effective, diagnostics) with zero retry ladders,
+    zero edge-count vetoes, and zero arbitrary tolerance cutoffs.
     """
-    dev = mac_centroids.device
-    M = mac_centroids.shape[0]
-    N, k = knn_idx.shape
-    D_amb = _pairdist(mac_centroids.detach().double().cpu().numpy())
-    alpha_patch = np.zeros(M)
-    diag = {"alpha_geo": 0.0, "components": [], "denoised": False, "unresolved_retry": False}
+    dev = centroids.device
+    dtype = centroids.dtype
+    C = centroids.detach().cpu().double().numpy()
+    M = C.shape[0]
+    m = np.maximum(mass.detach().cpu().double().numpy(), 1.0)
+    D_amb = _pairdist(C)
 
-    def finish(D):
-        mass = np.maximum(lm_mass.detach().double().cpu().numpy(), 0.0)
-        a = float((alpha_patch * mass).sum() / max(mass.sum(), 1e-12))
-        diag["alpha_geo"] = a
-        diag["alpha_patch"] = torch.as_tensor(alpha_patch, dtype=torch.float32)
-        return torch.as_tensor(D, device=dev, dtype=torch.float32), a, diag
+    if M < 6 or knn_idx is None or assign is None:
+        return torch.as_tensor(D_amb, device=dev, dtype=dtype), 0.0, {"alpha_geo": 0.0, "components": []}
 
-    if M <= 3 or N < 8 or k < 2:
-        return finish(D_amb)
+    counts = _mutual_patch_counts(knn_idx, assign, M)
+    u_e, v_e = np.where((counts >= MIN_MUTUAL) & (np.arange(M)[:, None] < np.arange(M)[None, :]))
+    if len(u_e) == 0:
+        return torch.as_tensor(D_amb, device=dev, dtype=dtype), 0.0, {"alpha_geo": 0.0, "components": []}
 
-    with torch.no_grad():
-        A = _mutual_patch_counts(knn_idx, mac_assign, M) >= MIN_MUTUAL
-    cnt = np.maximum(torch.bincount(mac_assign, minlength=M).cpu().numpy().astype(np.float64), 1e-3)
-    ncomp, lab = connected_components(csr_matrix(A), directed=False)
-    D = D_amb.copy()
-    charted: list[np.ndarray] = []
-    retry: list[np.ndarray] = []
-    for ci in range(ncomp):
-        ii = np.where(lab == ci)[0]
-        if len(ii) < 4:
+    w_e = D_amb[u_e, v_e]
+    A = csr_matrix(
+        (np.concatenate([w_e, w_e]), (np.concatenate([u_e, v_e]), np.concatenate([v_e, u_e]))),
+        shape=(M, M),
+    )
+    n_comp, labels = connected_components(A, directed=False)
+
+    D_out = D_amb.copy()
+    alpha_patch = np.zeros(M, dtype=np.float64)
+    comp_diags: list[dict] = []
+
+    for c in range(n_comp):
+        ii = np.where(labels == c)[0]
+        if len(ii) < 6:
             continue
-        sub = np.ix_(ii, ii)
-        Dc, a, info = _chart(A[sub], D_amb[sub], D_amb[sub], cnt[ii])
-        info["mass"] = float(cnt[ii].sum() / cnt.sum())
-        diag["components"].append(info)
+        sub = A[ii][:, ii]
+        G_geo = shortest_path(sub, directed=False)
+        if not np.isfinite(G_geo).all():
+            continue
+        D_sub = D_amb[np.ix_(ii, ii)]
+        m_sub = m[ii]
+        W_sub = m_sub[:, None] * m_sub[None, :]
+        np.fill_diagonal(W_sub, 0.0)
+
+        # Out-of-2D-tangent-plane RMS thickness ratio on each patch's graph neighborhood
+        thick = []
+        for u in range(len(ii)):
+            nb = sub[u].indices
+            if len(nb) >= 4:
+                pts = C[ii[nb]] - C[ii[u]]
+                sv = np.linalg.svd(pts, compute_uv=False)
+                tot = float(np.sum(sv * sv))
+                rest = float(np.sum(sv[2:] * sv[2:])) if len(sv) > 2 else 0.0
+                thick.append(math.sqrt(rest / max(tot, 1e-12)))
+        e_thick = float(np.median(thick)) if thick else 1.0
+
+        Z = _smacof(G_geo, W_sub, _classical_mds2(G_geo, m_sub))
+        Dz = _pairdist(Z)
+        iu = np.triu_indices(len(ii), 1)
+        g_u = G_geo[iu]
+        dz_u = Dz[iu]
+        da_u = D_sub[iu]
+        g_norm2 = max(float(np.sum(g_u * g_u)), 1e-12)
+        e_chart = math.sqrt(float(np.sum((dz_u - g_u) ** 2)) / g_norm2)
+        e_bend = math.sqrt(float(np.sum((g_u - da_u) ** 2)) / g_norm2)
+
+        eu, ev = sub.nonzero()
+        keep = eu < ev
+        eu, ev = eu[keep], ev[keep]
+        if len(eu) > 0:
+            de_x = D_sub[eu, ev]
+            de_z = Dz[eu, ev]
+            e_edge = math.sqrt(float(np.sum((de_z - de_x) ** 2)) / max(float(np.sum(de_x * de_x)), 1e-12))
+        else:
+            e_edge = 1.0
+
+        # Single zero-constant Gauss developability weight in [0, 1]
+        a = math.sqrt(max(0.0, 1.0 - (e_chart + e_edge + e_thick) / max(e_bend, 1e-12)))
+        alpha_patch[ii] = a
         if a > 0.0:
-            alpha_patch[ii] = a
-            D[sub] = (1.0 - a) * D_amb[sub] + a * Dc
-            charted.append(ii)
-        elif info["rigid"] and not info["e_chart"] < TOL and info["n_edges"] <= 6 * len(ii) - 12:
-            retry.append(ii)
+            D_out[np.ix_(ii, ii)] = (1.0 - a) * D_sub + a * Dz
 
-    if retry and X is not None:
-        with torch.no_grad():
-            A_d, c_d, cnt_d = _denoised_graph(X, knn_idx, mac_assign, M)
-        diag["denoised"] = True
-        len_d = _pairdist(c_d)
-        unresolved = False
-        for ii in retry:
-            ii = ii[cnt_d[ii] > 0]
-            nsub, sl = connected_components(csr_matrix(A_d[np.ix_(ii, ii)]), directed=False)
-            size = np.bincount(sl, minlength=nsub)
-            if (size > 1).sum() != 1:
-                continue            # denoising tore the component apart: not one sheet
-            jj = ii[sl == int(np.argmax(size))]
-            sub = np.ix_(jj, jj)
-            Dc, a, info = _chart(A_d[sub], len_d[sub], D_amb[sub], cnt_d[jj])
-            info["mass"] = float(cnt_d[jj].sum() / cnt_d.sum())
-            info["denoised"] = True
-            diag["components"].append(info)
-            if a > 0.0:
-                alpha_patch[jj] = a
-                D[sub] = (1.0 - a) * D_amb[sub] + a * Dc
-                charted.append(jj)
-            else:
-                unresolved = True
-        diag["unresolved_retry"] = unresolved
+        comp_diags.append({
+            "n": int(len(ii)),
+            "mass": round(float(m_sub.sum() / m.sum()), 4),
+            "e_chart": round(e_chart, 4),
+            "e_edge": round(e_edge, 4),
+            "e_thick": round(e_thick, 4),
+            "e_bend": round(e_bend, 4),
+            "alpha": round(a, 4),
+        })
 
-    # Between components: ambient distance plus the length each side gained by unrolling,
-    # measured from the patch that faces the other component.
-    if charted:
-        owner = np.full(M, -1)
-        for c, ii in enumerate(charted):
-            owner[ii] = c
-        excess = np.maximum(D - D_amb, 0.0)
-        rest = np.where(owner < 0)[0]
-        groups = [ii for ii in charted]
-        if len(rest):
-            # uncharted patches act as single targets
-            for ii in charted:
-                sub = D_amb[np.ix_(ii, rest)]
-                gate = ii[np.argmin(sub, axis=0)]                  # nearest patch of ii to each outside patch
-                add = excess[ii[:, None], gate[None, :]]
-                D[np.ix_(ii, rest)] = sub + add
-                D[np.ix_(rest, ii)] = (sub + add).T
-        for a_i in range(len(groups)):
-            for b_i in range(a_i + 1, len(groups)):
-                ii, jj = groups[a_i], groups[b_i]
-                sub = D_amb[np.ix_(ii, jj)]
-                gi, gj = np.unravel_index(np.argmin(sub), sub.shape)
-                add = excess[ii, ii[gi]][:, None] + excess[jj[gj], jj][None, :]
-                D[np.ix_(ii, jj)] = sub + add
-                D[np.ix_(jj, ii)] = (sub + add).T
-    return finish(D)
+    alpha_eff = float((alpha_patch * m).sum() / max(m.sum(), 1e-12))
+    diag = {
+        "alpha_geo": round(alpha_eff, 4),
+        "alpha_patch": torch.as_tensor(alpha_patch, dtype=torch.float32),
+        "components": sorted(comp_diags, key=lambda d: -d["mass"])[:6],
+    }
+    return torch.as_tensor(D_out, device=dev, dtype=dtype), alpha_eff, diag

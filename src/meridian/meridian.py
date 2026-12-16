@@ -9,7 +9,7 @@ from .primitives import (
     get_device,
     density_tempered_seeding,
     build_soft_barycenter_weights,
-    ivf_exact_knn,
+    ivf_knn,
     calibrate_local_affinities,
     symmetrize_knn_edges,
     burer_monteiro_init,
@@ -250,7 +250,7 @@ def _compute_patch_density_mass(
 
 
 class MERIDIAN:
-    """MERIDIAN v0.5: Multi-Scale Particle-Mesh Manifold Embedding."""
+    """MERIDIAN v0.6: Multi-Scale Particle-Mesh Manifold Embedding."""
 
     def __init__(
         self,
@@ -258,6 +258,7 @@ class MERIDIAN:
         n_components: int = 2,
         n_macro: int | None = None,
         n_ivf: int = 1024,
+        atlas_size: int = 200_000,
         delta_res: float = 0.195,
         core: bool = True,
         alpha_dens: float = 1.0,
@@ -268,7 +269,7 @@ class MERIDIAN:
         grid_size: int = 512,
         n_epochs: int = 260,
         init: str = "pca",
-        n_probe: int = 16,
+        n_probe: int = 32,
         alpha_seed: float = 0.5,
         use_geodesic: bool = True,
         metric: str = "euclidean",
@@ -282,6 +283,7 @@ class MERIDIAN:
         self.n_components = n_components
         self.n_macro = n_macro
         self.n_ivf = n_ivf
+        self.atlas_size = max(16, int(atlas_size))
         self.delta_res = delta_res
         self.core = core
         self.alpha_dens = alpha_dens
@@ -321,8 +323,8 @@ class MERIDIAN:
                 raise ValueError(f"MERIDIAN requires at least 4 samples, got N={N_in}")
             if D_in < 1:
                 raise ValueError("MERIDIAN requires at least one feature")
-            if N_in > 250_000:
-                raise ValueError("Megascale streaming (N > 250,000) requires a dense array or metric='precomputed'.")
+            if N_in > self.atlas_size:
+                raise ValueError(f"Megascale streaming (N > atlas_size={self.atlas_size}) requires a dense array or metric='precomputed'.")
             return self._fit_reference(X, atlas=False)
         X_arr = np.asarray(X)
         if X_arr.ndim != 2:
@@ -332,10 +334,10 @@ class MERIDIAN:
             raise ValueError(f"MERIDIAN requires at least 4 samples, got N={N_in}")
         if D_in < 1:
             raise ValueError("MERIDIAN requires at least one feature")
-        if N_in > 250_000:
+        if N_in > self.atlas_size:
             # The streaming projector validates every chunk, not just the head.
             from .megascale import fit_meridian_megascale
-            return fit_meridian_megascale(self, X_arr)
+            return fit_meridian_megascale(self, X_arr, atlas_size=self.atlas_size)
         return self._fit_reference(X_arr, atlas=False)
 
     def _fit_reference(self, X_arr, *, atlas, population_size: int | None = None):
@@ -410,19 +412,19 @@ class MERIDIAN:
             self._n_probe_eff = n_probe_eff
 
             # 1. k-NN + fuzzy local manifold affinities
-            # On CUDA, non-atlas fit uses exact blocked GEMM k-NN and defers M_ivf index
-            # construction until first transform() / save(), saving ~80-140ms on fit_transform().
+            # On CUDA, non-atlas fit uses exact blocked GEMM k-NN and builds the IVF
+            # index lazily on first transform()/save() (pure runtime speedup).
             if dev.type == "cuda" and not atlas:
                 ivf_centroids = None
                 ivf_assign = None
-                knn_idx, knn_dists = ivf_exact_knn(
+                knn_idx, knn_dists = ivf_knn(
                     X_t, None, None, k=k_eff, n_probe=n_probe_eff, exclude_self=True
                 )
             else:
                 ivf_centroids, ivf_assign, _ = density_tempered_seeding(
                     X_t, n_landmarks=M_ivf, alpha=self.alpha_seed, seed=self.seed, n_lloyd=2
                 )
-                knn_idx, knn_dists = ivf_exact_knn(
+                knn_idx, knn_dists = ivf_knn(
                     X_t, ivf_centroids, ivf_assign, k=k_eff, n_probe=n_probe_eff, exclude_self=True
                 )
             _, sigma, p_dir = calibrate_local_affinities(knn_dists)
@@ -466,47 +468,6 @@ class MERIDIAN:
                 D_macro, alpha_geo, geo_diag = compute_developable_macro_metric(
                     macro_centroids, macro_assign, knn_idx, lm_mass, X=X_t
                 )
-                # Adaptive local patch refinement: if a thin component failed coarse + denoised
-                # charting (e.g., tall aspect-ratio coiled sheet where coarse patches bridge layers),
-                # retry once at finer patch resolution and adopt ONLY if a component cleanly unrolls.
-                if (
-                    self.n_macro is None
-                    and geo_diag.get("unresolved_retry", False)
-                    and X_t is not None
-                ):
-                    M_fine = min(512, max(2 * M_macro, 384), max(4, N // 16))
-                    if M_fine > M_macro:
-                        seed_src = ivf_centroids if (ivf_centroids is not None and M_ivf > M_fine * 1.2) else X_t
-                        fine_centroids, _, _ = density_tempered_seeding(
-                            seed_src, n_landmarks=M_fine, alpha=self.alpha_seed, seed=self.seed + 5, n_lloyd=5
-                        )
-                        with torch.no_grad():
-                            fc_norm = (fine_centroids * fine_centroids).sum(dim=1)
-                            fine_assign = torch.empty(N, device=dev, dtype=torch.long)
-                            bs = 65536 if dev.type == "cuda" else 8192
-                            for i in range(0, N, bs):
-                                xb = X_t[i:i + bs]
-                                d2 = (xb * xb).sum(1, keepdim=True) + fc_norm.unsqueeze(0) - 2.0 * (xb @ fine_centroids.T)
-                                fine_assign[i:i + bs] = d2.argmin(dim=1)
-                        fine_lm_idx, fine_B_vals, fine_lm_mass = build_soft_barycenter_weights(
-                            X_t, fine_centroids, k_soft=4
-                        )
-                        D_fine, alpha_fine, fine_diag = compute_developable_macro_metric(
-                            fine_centroids, fine_assign, knn_idx, fine_lm_mass, X=X_t
-                        )
-                        mass_coarse = float(lm_mass[geo_diag["alpha_patch"].to(dev) > 0.0].sum().item()) / float(lm_mass.sum().clamp_min(1e-12).item())
-                        mass_fine = float(fine_lm_mass[fine_diag["alpha_patch"].to(dev) > 0.0].sum().item()) / float(fine_lm_mass.sum().clamp_min(1e-12).item())
-                        if alpha_fine > alpha_geo and mass_fine > mass_coarse + 0.02:
-                            macro_centroids = fine_centroids
-                            macro_assign = fine_assign
-                            lm_idx = fine_lm_idx
-                            B_vals = fine_B_vals
-                            lm_mass = fine_lm_mass
-                            M_macro = M_fine
-                            D_macro = D_fine
-                            alpha_geo = alpha_fine
-                            geo_diag = fine_diag
-                            geo_diag["refined_n_macro"] = M_fine
                 if alpha_geo > 0.0:
                     # Per-point unrolling weight: each component decides on its own.
                     alpha_pt = (B_vals * geo_diag["alpha_patch"].to(dev)[lm_idx]).sum(dim=1)
@@ -521,13 +482,14 @@ class MERIDIAN:
         self.geodesic_diag_ = geo_diag
 
         high_dim = (1.0 - w_2d) * (1.0 - alpha_geo)
-        off = D_macro[D_macro > 1e-9]
+        finite_macro = torch.isfinite(D_macro)
+        off = D_macro[finite_macro & (D_macro > 1e-9)]
         med_d_macro = float(torch.median(off).item()) if off.numel() > 0 else 1.0
         m_tilde = torch.clamp(lm_mass, min=1.0)
         m_tilde = m_tilde / torch.clamp(m_tilde.mean(), min=1e-12)
         d_hat = macro_target(D_macro, m_tilde, 1.0, high_dim,
                              1.0 - float(getattr(self, "compression", 0.0)))
-        W_full = (m_tilde.unsqueeze(1) * m_tilde.unsqueeze(0)) * (1.0 - torch.eye(M_macro, device=dev, dtype=torch.float32))
+        W_full = (m_tilde.unsqueeze(1) * m_tilde.unsqueeze(0)) * (1.0 - torch.eye(M_macro, device=dev, dtype=torch.float32)) * finite_macro.to(torch.float32)
 
         # 4. Smooth patch-diffused ambient-spread density masses (attenuated on 2D surfaces)
         alpha_dens_eff = float(self.alpha_dens) * (1.0 - w_2d)
@@ -544,9 +506,10 @@ class MERIDIAN:
 
         # 5. Globally unique rank-d Gram scaffold + primal/dual linear start (blended by alpha_geo)
         R0_init = self.init_radius
+        D_init = torch.where(finite_macro, D_macro, torch.full_like(D_macro, med_d_macro))
         if out_dim == 2:
             Z0 = burer_monteiro_init(
-                D_macro, masses=lm_mass, init=self.init, seed=self.seed,
+                D_init, masses=lm_mass, init=self.init, seed=self.seed,
                 n_steps=160, target_radius=R0_init,
             )
         else:
@@ -557,7 +520,7 @@ class MERIDIAN:
                 rff_cauchy_repulsion_nd,
             )
             Z0 = burer_monteiro_init_nd(
-                D_macro, out_dim, masses=lm_mass, init=self.init, seed=self.seed,
+                D_init, out_dim, masses=lm_mass, init=self.init, seed=self.seed,
                 n_steps=160, target_radius=R0_init,
             )
         R0 = R0_init
@@ -610,7 +573,7 @@ class MERIDIAN:
             if use_cpu_fast:
                 from ._cpu import Landmarks, adam_step, pressure
                 landmarks = Landmarks(lm_idx, B_vals, lm_mass)
-            grid_3d = min(int(self.grid_size), 96)
+            grid_3d = min(int(self.grid_size), 80)
             step_b_base = 0.04
             r_rms_est = float(R0_init)
 
@@ -840,17 +803,17 @@ class MERIDIAN:
                     step_vec = torch.where(snorm > cap_use, step_vec * (cap_use / torch.clamp(snorm, min=1e-6)), step_vec)
                     Y = Y - step_vec
 
-                # Whole-Phase-B gentle geometric resolution ramp + saturated-expander guard
+                # Smooth whole-Phase-B geometric resolution ramp with continuous saturation damping
                 if phase_b:
                     k_left = max(1, n_ramp - (epoch - exag_end) + 1)
                     if is_cuda:
                         rms_now_t = torch.sqrt((Y * Y).sum(dim=1).mean()).clamp_min(0.5)
-                        do_scale = (beta_t < beta_cap * 0.98) | (vir_scale_t <= 0.0)
-                        fac = torch.where(do_scale, (rms_target / rms_now_t).pow(1.0 / k_left), torch.ones_like(rms_now_t))
-                        Y = Y * fac
-                    elif beta_dyn < beta_cap * 0.98 or vir_scale <= 0.0:
+                        w_ramp = 1.0 - vir_scale_t.clamp_min(0.0) * (beta_t / beta_cap).pow(4)
+                        Y = Y * (rms_target / rms_now_t).pow(w_ramp / float(k_left))
+                    else:
                         rms_now = max(0.5, float(torch.sqrt((Y * Y).sum(dim=1).mean()).item()))
-                        Y = Y * ((rms_target / rms_now) ** (1.0 / k_left))
+                        w_ramp = 1.0 - max(0.0, vir_scale) * ((beta_dyn / beta_cap) ** 4)
+                        Y = Y * ((rms_target / rms_now) ** (w_ramp / float(k_left)))
                 Y = Y - Y.mean(dim=0, keepdim=True)
 
             if is_cuda:
@@ -858,14 +821,11 @@ class MERIDIAN:
                 if isinstance(R0, torch.Tensor):
                     R0 = float(R0.item())
 
-            # Unified fine-scale local chart refinement (same sub-pixel solver used at mega-scale!)
-            # Eliminates sub-pixel / sub-voxel FFT softening at ~40ms on GPU while keeping global layout & Silhouette intact.
-            if not atlas and N >= 1024 and X_t is not None:
+            # Unified fine-scale local chart refinement: identical 512-pt width and 20 steps
+            # across CPU and CUDA, all dataset sizes N >= 4, and all output dimensions.
+            if not atlas and N >= 4 and X_t is not None:
                 from ._charts import refine_on_device
-                if is_cuda:
-                    Y = refine_on_device(X_t, Y, k_eff, 24)
-                elif out_dim in (2, 3):
-                    Y = refine_on_device(X_t, Y, k_eff, 16, chart_width=256)
+                Y = refine_on_device(X_t, Y, k_eff, 20)
 
             # Finalize frozen reference state & repulsive potential grid (2D/3D)
             Z_final = _compute_barycenters(Y, lm_idx, B_vals, lm_mass)
@@ -899,7 +859,6 @@ class MERIDIAN:
         self._ood_state = fit_ood_state(knn_idx, knn_dists, valid=knn_valid)
         self._shift_ref = fit_open_space(Y, macro_assign, M_macro).detach().cpu()
         self._patch_size = N / M_macro
-        self._stream_max = None
 
         self.beta_eq_ = float(beta_dyn)
         self.embedding_ = Y.detach().cpu().numpy().astype(np.float32)
@@ -957,12 +916,8 @@ class MERIDIAN:
             "m_tilde": self._m_tilde.to(dev),
             "grid_state": {k: (v.to(dev) if isinstance(v, torch.Tensor) else v) for k, v in self._grid_state.items()},
             "ood_state": ood_dev,
-            "atlas_sharp": bool(getattr(self, "_atlas_sharp", False)),
             "beta_eq": float(getattr(self, "beta_eq_", 0.25)),
         }
-        if getattr(self, "_stream_max", None) is not None:
-            self._dev_cache["stream_max"] = torch.tensor(self._stream_max, device=dev)
-            self._dev_cache["stream_seen"] = torch.tensor(-float("inf"), device=dev)
         return self._dev_cache
 
     def transform_with_diagnostics(
@@ -1024,7 +979,7 @@ class MERIDIAN:
         k = getattr(self, "_k_eff", min(self.n_neighbors, st["X_ref"].shape[0]))
         n_probe_eff = getattr(self, "_n_probe_eff", self.n_probe)
 
-        q_idx, q_dists = ivf_exact_knn(
+        q_idx, q_dists = ivf_knn(
             st["X_ref"], st["ivf_c"], st["ivf_a"], k=k, n_probe=n_probe_eff, exclude_self=False, Q=X_q
         )
 
@@ -1055,7 +1010,7 @@ class MERIDIAN:
         *,
         freeze_reference: bool = True,
         n_update_epochs: int | None = None,
-        atlas_size: int = 200_000,
+        atlas_size: int | None = None,
     ) -> "MERIDIAN":
         """Incrementally stream/append a new batch into the atlas.
 
@@ -1070,7 +1025,7 @@ class MERIDIAN:
             X_new,
             freeze_reference=freeze_reference,
             n_update_epochs=n_update_epochs,
-            atlas_size=atlas_size,
+            atlas_size=self.atlas_size if atlas_size is None else int(atlas_size),
         )
 
     def transform(self, X_new) -> np.ndarray:
@@ -1111,7 +1066,7 @@ class MERIDIAN:
                 keep[:, -1] &= ~keep.all(1)
                 ids, dist = ids[keep].view(n, k), dist[keep].view(n, k)
             else:
-                ids, dist = ivf_exact_knn(X, cells, cell_of, k=k, n_probe=self._n_probe_eff, exclude_self=True)
+                ids, dist = ivf_knn(X, cells, cell_of, k=k, n_probe=self._n_probe_eff, exclude_self=True)
             macro = self._macro_centroids.to(dev)
             if len(macro) == len(cells):
                 patch = cell_of
@@ -1122,4 +1077,3 @@ class MERIDIAN:
             self._patch_size = n / len(macro)
             # A streaming fit from before v0.3 did not record the largest novelty among its
             # rows: without that bar no later row is sent all the way to open space.
-            self._stream_max = float("inf") if getattr(self, "_is_atlas", False) else None

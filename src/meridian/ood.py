@@ -260,126 +260,61 @@ def place_queries_with_diagnostics(
         v_sl = q_valid[sl] if q_valid is not None else None
         novelty, support = score_ood(idx, d, ood_dev_state, valid=v_sl)
         nbr = dev_state["Y_ref"][idx]
-        delta_d = d - d[:, :1]
-        if v_sl is not None:
-            vf = v_sl.to(d.dtype)
-            d_span = (delta_d * vf).max(dim=1, keepdim=True).values
-        else:
-            d_span = delta_d[:, -1:]
-        sharp = bool(dev_state.get("atlas_sharp", False))
-        if sharp:
-            from .primitives import calibrate_local_affinities
-            _, sigma_q, weights = calibrate_local_affinities(d, valid=v_sl)
-            width = sigma_q[:, None].clamp_min(1.e-6)
-        else:
-            width = torch.maximum(dev_state["sigma_ref"][idx], d_span / 3).clamp_min_(1.e-6)
-            weights = torch.exp(-delta_d / width)
+        # Unified scale-invariant perplexity-calibrated Weiszfeld placement across all N
+        from .primitives import calibrate_local_affinities
+        _, sigma_q, weights = calibrate_local_affinities(d, valid=v_sl)
+        width = sigma_q[:, None].clamp_min(1.e-6)
+        empty_q = (v_sl.sum(dim=1) == 0) if v_sl is not None else None
         if v_sl is not None:
             weights = torch.where(v_sl, weights, torch.zeros_like(weights))
-            # Ensure isolated query rows still have a finite unit fallback weight on col 0
-            empty_row = weights.sum(dim=1, keepdim=True) <= 1e-12
-            if empty_row.any():
-                weights = torch.where(empty_row, torch.cat([torch.ones_like(weights[:, :1]), torch.zeros_like(weights[:, 1:])], dim=1), weights)
 
-        # Initialize in a high-support neighborhood, not in the gap
-        # between disjoint modes whose mean may have no support at all.
         r2 = (nbr[:, :, None] - nbr[:, None]).square().sum(3)
-        if sharp:
-            if k > 1:
-                # Estimate local 2D scale from strictly distinct neighbor pairs so
-                # duplicate or coincident atlas twins cannot collapse h2 to zero.
-                r2_max = r2.amax(dim=(1, 2))
-                tol = (r2_max * 1e-12).clamp_min(1e-24)[:, None, None]
-                distinct_r2 = torch.where(r2 > tol, r2, torch.full_like(r2, float("inf")))
-                nn_r2 = distinct_r2.min(dim=2).values
-                fin_nn = torch.isfinite(nn_r2)
-                cnt_nn = fin_nn.sum(dim=1)
-                # Smooth harmonic mean of distinct nearest-neighbor squared spacings:
-                # strictly scale-invariant, outlier-resistant, and Lipschitz across seams.
-                inv_sum = torch.where(fin_nn, 1.0 / nn_r2.clamp_min(1e-12), torch.zeros_like(nn_r2)).sum(dim=1)
-                h2_hm = cnt_nn.clamp_min(1).to(r2.dtype) / inv_sum.clamp_min(1e-12)
-                fallback = torch.where(r2_max > 1e-12, r2_max, torch.ones_like(r2_max))
-                h2 = torch.where(cnt_nn > 0, h2_hm, fallback).clamp_min(1e-12)
-            else:
-                h2 = torch.ones(len(idx), device=dev, dtype=r2.dtype)
-            # Anchor on the closest high-D atlas neighbor with strictly dimensionless
-            # local scale r^2 / h2 (invariant to embedding scale Y -> c * Y).
-            mode = nbr[:, 0]
-            coherent = weights / (1.0 + (nbr - mode[:, None]).square().sum(2) / h2[:, None])
-            y = (coherent[:, :, None] * nbr).sum(1) / coherent.sum(1, keepdim=True).clamp_min(1.e-12)
-            del r2
-            # Exact majorization-minimization (Weiszfeld) iterations for weighted Cauchy
-            # loss: unconditionally contractive convex combination with zero damping constants.
-            for _ in range(n_newton):
-                delta = y[:, None] - nbr
-                gc = coherent / (1.0 + delta.square().sum(2) / h2[:, None])
-                y = (gc[:, :, None] * nbr).sum(1) / gc.sum(1, keepdim=True).clamp_min(1.e-12)
-            delta = y[:, None] - nbr
-            d2 = delta.square().sum(2)
-            move = (coherent[:, :, None] * dev_state["shift_ref"][idx]).sum(1) / coherent.sum(1, keepdim=True).clamp_min(1.e-12)
-            # Finite-variance coherent weight (1/(1+d^2/h2)^2 tail) so radius stays
-            # bounded by the local coherent mode even beside a manifold seam.
-            w = coherent / (1.0 + d2 / h2[:, None])
+        if k > 1:
+            r2_max = r2.amax(dim=(1, 2))
+            tol = (r2_max * 1e-12).clamp_min(1e-24)[:, None, None]
+            distinct_r2 = torch.where(r2 > tol, r2, torch.full_like(r2, float("inf")))
+            nn_r2 = distinct_r2.min(dim=2).values
+            fin_nn = torch.isfinite(nn_r2)
+            cnt_nn = fin_nn.sum(dim=1)
+            inv_sum = torch.where(fin_nn, 1.0 / nn_r2.clamp_min(1e-12), torch.zeros_like(nn_r2)).sum(dim=1)
+            h2_hm = cnt_nn.clamp_min(1).to(r2.dtype) / inv_sum.clamp_min(1e-12)
+            fallback = torch.where(r2_max > 1e-12, r2_max, torch.ones_like(r2_max))
+            h2 = torch.where(cnt_nn > 0, h2_hm, fallback).clamp_min(1e-12)
         else:
-            h2 = None
-            modes = (weights[:, None] / (1.0 + r2 * 0.25)).sum(2).argmax(1)
-            mode = nbr[torch.arange(len(idx), device=dev), modes]
-            coherent = weights / (1.0 + (nbr - mode[:, None]).square().sum(2) * 0.15)
-            y = (coherent[:, :, None] * nbr).sum(1) / coherent.sum(1, keepdim=True).clamp_min(1.e-8)
-            del r2
-            if out_dim == 2:
-                for _ in range(n_newton):
-                    delta = y[:, None] - nbr
-                    gc = (2 * coherent) / (1.0 + delta.square().sum(2))
-                    step = (gc[:, :, None] * delta).sum(1) / (gc.sum(1, keepdim=True) + 0.15)
-                    y = y - 0.85 * step
-            else:
-                from ._nd import damped_newton_step_nd
-                gs = dev_state.get("grid_state")
-                b_rep = float(dev_state.get("beta_eq", 0.0))
-                for _ in range(n_newton):
-                    y = damped_newton_step_nd(y, nbr, coherent, grid_state=gs, beta_rep=b_rep)
+            h2 = torch.ones(len(idx), device=dev, dtype=r2.dtype)
+
+        mode = nbr[:, 0]
+        coherent = weights / (1.0 + (nbr - mode[:, None]).square().sum(2) / h2[:, None])
+        y = (coherent[:, :, None] * nbr).sum(1) / coherent.sum(1, keepdim=True).clamp_min(1.e-12)
+        del r2
+        for _ in range(n_newton):
             delta = y[:, None] - nbr
-            d2 = delta.square().sum(2)
-            move = (coherent[:, :, None] * dev_state["shift_ref"][idx]).sum(1) / coherent.sum(1, keepdim=True).clamp_min(1.e-8)
-            w = weights / (1.0 + d2)
+            gc = coherent / (1.0 + delta.square().sum(2) / h2[:, None])
+            y = (gc[:, :, None] * nbr).sum(1) / gc.sum(1, keepdim=True).clamp_min(1.e-12)
+        delta = y[:, None] - nbr
+        d2 = delta.square().sum(2)
+        move = (coherent[:, :, None] * dev_state["shift_ref"][idx]).sum(1) / coherent.sum(1, keepdim=True).clamp_min(1.e-12)
+        w = coherent / (1.0 + d2 / h2[:, None])
         radius = ((w * d2).sum(1) / w.sum(1).clamp_min(1.e-12)).sqrt()
-        # How far along the way to open space. A query no better supported than the least
-        # supported of its k neighbours (chance quantile ** k = 1 - support for an ordinary
-        # row) takes a local step of at most two neighbourhood radii. One that out-scores
-        # a whole patch's worth of fitted rows (chance quantile ** n for a patch of n rows)
-        # goes all the way. In a streaming fit the rows streamed through the atlas are the
-        # fitted rows: none of them is novel, and a later query is only once it out-scores
-        # every one of them, fully so one reference spread beyond.
+
+        # Unified reference-null novelty displacement law (identical across all dataset sizes)
         unsupported = 1.0 - support
-        if "stream_max" in dev_state:
-            novel = ((novelty - dev_state["stream_max"]) / ood_dev_state["spread"]).clamp(0.0, 1.0)
-            dev_state["stream_seen"] = torch.maximum(dev_state["stream_seen"], novelty.max())
-        else:
-            novel = unsupported.pow(max(dev_state["patch_size"] / k, 1.0))
-        # A query that coincides with a fitted row is that row, whatever its score, and
-        # stays with it; continuously so as it comes closer to a fitted row than that row
-        # is to any other fitted row.
         if v_sl is not None:
             d_fin = torch.where(v_sl, d, torch.full_like(d, float("inf")))
             near, which = d_fin.min(dim=1)
             near = torch.where(torch.isfinite(near), near, torch.zeros_like(near))
         else:
             near, which = d.min(dim=1)
+        novel = unsupported.pow(max(dev_state["patch_size"] / k, 1.0))
         spacing = ood_dev_state["d_near"][idx.gather(1, which[:, None]).flatten()]
         novel = novel * torch.where(near < spacing, near / spacing.clamp_min(1.e-30), torch.ones_like(near))
         local = (2.0 * radius / move.norm(dim=1).clamp_min(1.e-12)).clamp_max(1.0)
         y_placed = y + (novel + (unsupported - novel).clamp_min(0.0) * local)[:, None] * move
-        empty_q = (v_sl.sum(dim=1) == 0) if v_sl is not None else None
+
         if empty_q is not None and bool(empty_q.any()):
-            # Place completely disconnected precomputed query rows in open space outside the
-            # reference map, invariant to reference row order (never collapsing onto Y_ref[0]).
-            y_ref = dev_state["Y_ref"]
-            y_mean = y_ref.mean(dim=0)
-            y_rad = (y_ref - y_mean[None, :]).norm(dim=1).max().clamp_min(1.0)
-            e0 = torch.zeros_like(y_mean)
-            e0[0] = 1.0
-            open_pt = y_mean + (1.25 * y_rad) * e0
+            open_sites = dev_state["Y_ref"] + dev_state["shift_ref"]
+            y_mean = dev_state["Y_ref"].mean(dim=0, keepdim=True)
+            open_pt = open_sites[(open_sites - y_mean).square().sum(dim=1).argmax()]
             y_placed = torch.where(empty_q[:, None], open_pt[None, :].expand_as(y_placed), y_placed)
         result["Y"][sl] = y_placed
         if return_diagnostics:

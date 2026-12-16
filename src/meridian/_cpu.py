@@ -5,6 +5,7 @@ for a symmetric graph: both directed edges are already in the input. Numba
 caches machine code on the first call, as in umap-learn.
 """
 from __future__ import annotations
+import threading
 
 import numpy as np
 from numba import get_num_threads, njit, prange, set_num_threads
@@ -12,18 +13,22 @@ from scipy.sparse import csr_matrix
 import torch
 
 
+_NUMBA_LOCK = threading.Lock()
+
+
 def _compute(kernel, *args):
-    # Respect a caller's PyTorch thread limit. Numba masks its worker pool
-    # per calling thread, so restore the mask even when compilation fails.
-    previous = get_num_threads()
-    limit = torch.get_num_threads()
-    if previous <= limit:
-        return kernel(*args)
-    set_num_threads(limit)
-    try:
-        return kernel(*args)
-    finally:
-        set_num_threads(previous)
+    with _NUMBA_LOCK:
+        # Respect a caller's PyTorch thread limit. Numba masks its worker pool
+        # per calling thread, so restore the mask even when compilation fails.
+        previous = get_num_threads()
+        limit = torch.get_num_threads()
+        if previous <= limit:
+            return kernel(*args)
+        set_num_threads(limit)
+        try:
+            return kernel(*args)
+        finally:
+            set_num_threads(previous)
 
 
 # Pairwise reduction and multiply-add contraction allow SIMD over features.

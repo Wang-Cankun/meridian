@@ -98,56 +98,35 @@ def burer_monteiro_init_nd(
 # 2. Native 3D FFT Particle-Mesh Repulsion (Trilinear CIC + 3D rfftn/irfftn)
 # ---------------------------------------------------------------------------
 
-def _trilinear_indices_weights(Y: torch.Tensor, origin: torch.Tensor, inv_h: float, G: int):
-    """Compute trilinear CIC corner indices, weights, and OOB attenuation in 3D."""
-    u_raw = (Y[:, 0] - origin[0]) * inv_h
-    v_raw = (Y[:, 1] - origin[1]) * inv_h
-    w_raw = (Y[:, 2] - origin[2]) * inv_h
-    hi_lim = G - 1.0001
-    du = torch.clamp(-u_raw, min=0.0) + torch.clamp(u_raw - hi_lim, min=0.0)
-    dv = torch.clamp(-v_raw, min=0.0) + torch.clamp(v_raw - hi_lim, min=0.0)
-    dw = torch.clamp(-w_raw, min=0.0) + torch.clamp(w_raw - hi_lim, min=0.0)
-    h = 1.0 / inv_h
-    oob_decay = 1.0 / (1.0 + (du * du + dv * dv + dw * dw) * (h * h))
-
-    u = torch.clamp(u_raw, 0.0, hi_lim)
-    v = torch.clamp(v_raw, 0.0, hi_lim)
-    w = torch.clamp(w_raw, 0.0, hi_lim)
-    ix, iy, iz = u.long(), v.long(), w.long()
-    fx, fy, fz = u - ix.float(), v - iy.float(), w - iz.float()
-    ox, oy, oz = 1.0 - fx, 1.0 - fy, 1.0 - fz
-
+def _trilinear_indices_weights(
+    Y: torch.Tensor, origin: torch.Tensor, inv_h: float | torch.Tensor, G: int
+) -> tuple[list[torch.Tensor], list[torch.Tensor], torch.Tensor]:
+    """Return 8 corner flat indices, trilinear weights, and squared outside-box distance."""
+    top = G - 1.0001
+    ux = (Y[:, 0] - origin[0]) * inv_h
+    uy = (Y[:, 1] - origin[1]) * inv_h
+    uz = (Y[:, 2] - origin[2]) * inv_h
+    u = torch.clamp(ux, 0.0, top)
+    v = torch.clamp(uy, 0.0, top)
+    w = torch.clamp(uz, 0.0, top)
+    d2_out = ((ux - u).square() + (uy - v).square() + (uz - w).square()) / (inv_h * inv_h)
+    ix = u.long(); iy = v.long(); iz = w.long()
+    fx = u - ix.float(); fy = v - iy.float(); fz = w - iz.float()
+    ox = 1.0 - fx; oy = 1.0 - fy; oz = 1.0 - fz
     G2 = G * G
     base = ix * G2 + iy * G + iz
-    idx = (
-        base,
-        base + 1,
-        base + G,
-        base + G + 1,
-        base + G2,
-        base + G2 + 1,
-        base + G2 + G,
-        base + G2 + G + 1,
-    )
-    wts = (
-        ox * oy * oz,
-        ox * oy * fz,
-        ox * fy * oz,
-        ox * fy * fz,
-        fx * oy * oz,
-        fx * oy * fz,
-        fx * fy * oz,
-        fx * fy * fz,
-    )
-    in_bounds = (
-        (u_raw >= 0.0) & (u_raw <= hi_lim)
-        & (v_raw >= 0.0) & (v_raw <= hi_lim)
-        & (w_raw >= 0.0) & (w_raw <= hi_lim)
-    )
-    return idx, wts, oob_decay, in_bounds
+    idx = [
+        base, base + 1, base + G, base + G + 1,
+        base + G2, base + G2 + 1, base + G2 + G, base + G2 + G + 1,
+    ]
+    wts = [
+        ox * oy * oz, ox * oy * fz, ox * fy * oz, ox * fy * fz,
+        fx * oy * oz, fx * oy * fz, fx * fy * oz, fx * fy * fz,
+    ]
+    return idx, wts, d2_out
 
 
-def _trilinear_gather(grid_flat: torch.Tensor, idx: tuple, wts: tuple) -> torch.Tensor:
+def _trilinear_gather(grid_flat: torch.Tensor, idx: list[torch.Tensor], wts: list[torch.Tensor]) -> torch.Tensor:
     out = wts[0] * grid_flat[idx[0]]
     for c in range(1, 8):
         out = out + wts[c] * grid_flat[idx[c]]
@@ -167,61 +146,31 @@ def _fft_cauchy_repulsion_3d_impl(
     step_size: float = 0.0,
     width_hint: float | None = None,
 ):
-    """True 3D FFT particle-mesh repulsion with 3D Coulomb near-field core & compiled CPU Mesh3D."""
-    N = Y.shape[0]
+    """3D FFT particle-mesh Cauchy repulsion on an exact bounding box and fixed grid G."""
     dev = Y.device
-    G = 96 if grid_size is None else int(grid_size)
+    G = 64 if grid_size is None else int(grid_size)
     G = max(8, G)
+    G2 = 2 * G
 
     with torch.no_grad():
-        if N > 2000:
-            sub_y = Y if N <= 200_000 else Y[:: max(1, N // 200_000)]
-            if dev.type == "cpu" and Y.dtype == torch.float32:
-                from ._cpu import mesh_limits_3d
-                ymin, ymax = mesh_limits_3d(sub_y)
-            else:
-                sy = sub_y if len(sub_y) <= 8192 else sub_y[:: max(1, len(sub_y) // 8192)]
-                k_tail = max(1, int(0.0005 * len(sy)) + 1)
-                ymin = torch.topk(sy, k_tail, dim=0, largest=False).values[-1]
-                ymax = torch.topk(sy, k_tail, dim=0, largest=True).values[-1]
-        else:
-            ymin = Y.min(dim=0).values
-            ymax = Y.max(dim=0).values
+        ymin = Y.min(dim=0).values
+        ymax = Y.max(dim=0).values
         span = torch.clamp(ymax - ymin, min=1e-3)
         pad = 0.08 * span + 1e-2
         origin = ymin - pad
         extent = span + 2.0 * pad
-        if dev.type == "cuda" and not return_grid and width_hint is not None:
-            w_check = float(width_hint)
-            while G > 12 and G % 2 == 0 and w_check <= 8.0 * step_size * (G // 2 - 1):
-                G //= 2
-            G2 = 2 * G
+
+        if dev.type == "cuda" and not return_grid:
             width_t = extent.max()
             h = width_t / float(G - 1)
             inv_h = float(G - 1) / width_t
-        else:
-            width = float(extent.max().item())
-            if not return_grid:
-                while G > 12 and G % 2 == 0 and width <= 8.0 * step_size * (G // 2 - 1):
-                    G //= 2
-            G2 = 2 * G
-            h = width / (G - 1)
-            inv_h = 1.0 / h
-
-        if dev.type == "cpu" and not return_grid and Y.dtype == torch.float32:
-            from ._cpu import Mesh3D
-            grad_rep, Z_part = Mesh3D(Y, origin, inv_h, G, mass_pt).repulsion(h, core, beta_rep)
-            return grad_rep, Z_part, h, None
-
-        if dev.type == "cuda" and not return_grid:
             from ._opt_cuda import cic_scatter_3d_cuda, cic_gather_3d_cuda
-            inv_h_t = inv_h if isinstance(inv_h, torch.Tensor) else torch.tensor(inv_h, device=dev, dtype=torch.float32)
             rho_pad = torch.zeros((G2, G2, G2), device=dev, dtype=torch.float32)
             Y_c = Y.contiguous()
             orig_c = origin.contiguous()
-            used_fused = cic_scatter_3d_cuda(Y_c, orig_c, inv_h_t, mass_pt, rho_pad, G)
+            used_fused = cic_scatter_3d_cuda(Y_c, orig_c, inv_h, mass_pt, rho_pad, G)
             if not used_fused:
-                idx, wts, oob_decay, _ = _trilinear_indices_weights(Y, origin, inv_h, G)
+                idx, wts, _ = _trilinear_indices_weights(Y, origin, inv_h, G)
                 grid_flat = torch.zeros(G * G * G, device=dev, dtype=torch.float32)
                 for c in range(8):
                     grid_flat.scatter_add_(0, idx[c], wts[c] * mass_pt if mass_pt is not None else wts[c])
@@ -248,7 +197,7 @@ def _fft_cauchy_repulsion_3d_impl(
             del K
             pw = (rho_fft.real.square() + rho_fft.imag.square()) * K_fft_re
             z_t = (2.0 * pw.sum() - pw[:, :, 0].sum() - pw[:, :, G].sum()) / float(G2 * G2 * G2)
-            z_t = z_t.clamp_min(1e-6)
+            z_t = z_t.clamp_min(1e-12)
             del K_fft_re, pw
             Fx_k = torch.fft.rfftn(dx * dK)
             del dK
@@ -263,14 +212,24 @@ def _fft_cauchy_repulsion_3d_impl(
                 scale_t = torch.tensor(scale_t, device=dev, dtype=torch.float32)
             if used_fused:
                 grad_rep = torch.empty_like(Y_c)
-                cic_gather_3d_cuda(Y_c, orig_c, inv_h_t, mass_pt, Fx_grid, Fy_grid, Fz_grid, scale_t, grad_rep, G)
+                cic_gather_3d_cuda(Y_c, orig_c, inv_h, mass_pt, Fx_grid, Fy_grid, Fz_grid, scale_t, grad_rep, G)
                 return grad_rep, z_t, h, None
-            fx_i = _trilinear_gather(Fx_grid.reshape(-1), idx, wts) * oob_decay
-            fy_i = _trilinear_gather(Fy_grid.reshape(-1), idx, wts) * oob_decay
-            fz_i = _trilinear_gather(Fz_grid.reshape(-1), idx, wts) * oob_decay
+            fx_i = _trilinear_gather(Fx_grid.reshape(-1), idx, wts)
+            fy_i = _trilinear_gather(Fy_grid.reshape(-1), idx, wts)
+            fz_i = _trilinear_gather(Fz_grid.reshape(-1), idx, wts)
             if mass_pt is not None:
                 fx_i = fx_i * mass_pt; fy_i = fy_i * mass_pt; fz_i = fz_i * mass_pt
             return torch.stack([fx_i * scale_t, fy_i * scale_t, fz_i * scale_t], dim=1), z_t, h, None
+
+        width = float(extent.max().item())
+        h = width / (G - 1)
+        inv_h = 1.0 / h
+
+        if dev.type == "cpu" and not return_grid and Y.dtype == torch.float32:
+            from ._cpu import Mesh3D
+            mesh_cpu = Mesh3D(Y, origin, inv_h, G, mass_pt)
+            grad_rep, Z_part = mesh_cpu.repulsion(h, core, beta_rep)
+            return grad_rep, Z_part, h, None
 
         if dev.type == "cpu":
             from ._cpu import Mesh3D
@@ -278,17 +237,14 @@ def _fft_cauchy_repulsion_3d_impl(
             rho_pad = torch.zeros((G2, G2, G2), device=dev, dtype=torch.float32)
             rho_pad[:G, :G, :G] = torch.from_numpy(mesh_cpu.grid)
         else:
-            idx, wts, oob_decay, _ = _trilinear_indices_weights(Y, origin, inv_h, G)
+            idx, wts, _ = _trilinear_indices_weights(Y, origin, inv_h, G)
             grid_flat = torch.zeros(G * G * G, device=dev, dtype=torch.float32)
-            if mass_pt is not None:
-                for c in range(8):
-                    grid_flat.scatter_add_(0, idx[c], wts[c] * mass_pt)
-            else:
-                for c in range(8):
-                    grid_flat.scatter_add_(0, idx[c], wts[c])
+            for c in range(8):
+                grid_flat.scatter_add_(0, idx[c], wts[c] * mass_pt if mass_pt is not None else wts[c])
             rho_pad = torch.zeros((G2, G2, G2), device=dev, dtype=torch.float32)
             rho_pad[:G, :G, :G] = grid_flat.view(G, G, G)
             del grid_flat
+
         rho_fft = torch.fft.rfftn(rho_pad)
         del rho_pad
         okey3 = (G, str(dev))
@@ -307,7 +263,6 @@ def _fft_cauchy_repulsion_3d_impl(
         dK = (torch.sqrt(K) * torch.pow(h * h + r2, -1.5)) if core else (K * K)
         del r2
 
-        # Compute each 3D field sequentially so peak VRAM stays tiny even at 96^3 -> 192^3
         Phi_grid = torch.fft.irfftn(rho_fft * torch.fft.rfftn(K), s=(G2, G2, G2))[:G, :G, :G].contiguous()
         del K
         Fx_grid = torch.fft.irfftn(rho_fft * torch.fft.rfftn(dx * dK), s=(G2, G2, G2))[:G, :G, :G].contiguous()
@@ -319,15 +274,12 @@ def _fft_cauchy_repulsion_3d_impl(
             grad_rep, Z_part = mesh_cpu.gather(Phi_grid, Fx_grid, Fy_grid, Fz_grid, beta_rep)
         else:
             phi_i = _trilinear_gather(Phi_grid.reshape(-1), idx, wts)
-            fx_i = _trilinear_gather(Fx_grid.reshape(-1), idx, wts) * oob_decay
-            fy_i = _trilinear_gather(Fy_grid.reshape(-1), idx, wts) * oob_decay
-            fz_i = _trilinear_gather(Fz_grid.reshape(-1), idx, wts) * oob_decay
+            fx_i = _trilinear_gather(Fx_grid.reshape(-1), idx, wts)
+            fy_i = _trilinear_gather(Fy_grid.reshape(-1), idx, wts)
+            fz_i = _trilinear_gather(Fz_grid.reshape(-1), idx, wts)
             if mass_pt is not None:
-                phi_i = phi_i * mass_pt
-                fx_i = fx_i * mass_pt
-                fy_i = fy_i * mass_pt
-                fz_i = fz_i * mass_pt
-            Z_part = float(torch.clamp(phi_i.sum(), min=1e-6).item())
+                phi_i = phi_i * mass_pt; fx_i = fx_i * mass_pt; fy_i = fy_i * mass_pt; fz_i = fz_i * mass_pt
+            Z_part = float(torch.clamp(phi_i.sum(), min=1e-12).item())
             scale = -4.0 * beta_rep / Z_part
             grad_rep = torch.stack([fx_i * scale, fy_i * scale, fz_i * scale], dim=1)
 
@@ -356,7 +308,7 @@ def fft_cauchy_repulsion_3d(
     core: bool = True,
     step_size: float = 0.0,
 ) -> tuple[torch.Tensor, float] | tuple[torch.Tensor, float, dict]:
-    """True 3D FFT particle-mesh Cauchy repulsion with progressive dyadic coarsening."""
+    """3D FFT particle-mesh Cauchy repulsion on a fixed grid."""
     grad_rep, Z_part, _, grid_state = _fft_cauchy_repulsion_3d_impl(
         Y, grid_size=grid_size, beta_rep=beta_rep, return_grid=return_grid,
         mass_pt=mass_pt, core=core, step_size=step_size,
@@ -371,7 +323,9 @@ def eval_frozen_repulsion_grid_3d(
     y: torch.Tensor,
     grid_state: dict,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Trilinear lookup of frozen 3D repulsive potential, gradient, and diagonal curvature."""
+    """Trilinear lookup of frozen 3D repulsive potential, gradient, and curvature
+    with smooth C^0 analytical Cauchy far-field decay outside the bounding box.
+    """
     origin = grid_state["origin"].to(y.device)
     h = float(grid_state["h"])
     G = int(grid_state["G"])
@@ -381,11 +335,13 @@ def eval_frozen_repulsion_grid_3d(
     Fz_f = grid_state["Fz_grid"].to(y.device).reshape(-1)
 
     with torch.no_grad():
-        idx, wts, _, in_bounds = _trilinear_indices_weights(y, origin, 1.0 / h, G)
-        phi = torch.where(in_bounds, _trilinear_gather(Phi_f, idx, wts), torch.zeros(len(y), device=y.device, dtype=y.dtype))
-        gx = torch.where(in_bounds, _trilinear_gather(Fx_f, idx, wts), torch.zeros(len(y), device=y.device, dtype=y.dtype))
-        gy = torch.where(in_bounds, _trilinear_gather(Fy_f, idx, wts), torch.zeros(len(y), device=y.device, dtype=y.dtype))
-        gz = torch.where(in_bounds, _trilinear_gather(Fz_f, idx, wts), torch.zeros(len(y), device=y.device, dtype=y.dtype))
+        idx, wts, d2_out = _trilinear_indices_weights(y, origin, 1.0 / h, G)
+        decay_phi = 1.0 / (1.0 + d2_out)
+        decay_grad = decay_phi * torch.sqrt(decay_phi)
+        phi = _trilinear_gather(Phi_f, idx, wts) * decay_phi
+        gx = _trilinear_gather(Fx_f, idx, wts) * decay_grad
+        gy = _trilinear_gather(Fy_f, idx, wts) * decay_grad
+        gz = _trilinear_gather(Fz_f, idx, wts) * decay_grad
         grad_phi = -2.0 * torch.stack([gx, gy, gz], dim=1)
         curv = torch.clamp(2.0 * phi, min=0.0)
     return phi, grad_phi, curv
@@ -456,7 +412,12 @@ def rff_cauchy_repulsion_nd(
 # ---------------------------------------------------------------------------
 
 def fit_open_space_nd(Y_ref: torch.Tensor, patch: torch.Tensor, n_patch: int) -> torch.Tensor:
-    """Open-space patch displacement in 3D (64^3 EDT) or general d > 3 (outward clearance)."""
+    """Dimension-independent verified-clearance open-space patch displacement in R^d (d >= 2).
+
+    Evaluates deterministic candidate sites along spherical shells around the data
+    cloud and chooses, for each patch, the nearest site whose clearance to every
+    fitted patch sphere (center_j, radius_j) is at least 2 * radius_i.
+    """
     dev = Y_ref.device
     out_dim = Y_ref.shape[1]
     with torch.no_grad():
@@ -468,51 +429,37 @@ def fit_open_space_nd(Y_ref: torch.Tensor, patch: torch.Tensor, n_patch: int) ->
         first = torch.cumsum(cnt.long(), 0) - cnt.long()
         mid = (first + (cnt.long() // 2)).clamp_max(len(dist) - 1)
         radius = torch.where(cnt > 0, dist[order][mid], torch.zeros_like(cnt))
+        need = 2.0 * radius.clamp_min(1e-3)
 
-        if out_dim == 3:
-            from scipy.ndimage import distance_transform_edt
+        # Deterministic isotropic candidate sites around the global cloud in R^d
+        mean_y = Y_ref.mean(dim=0, keepdim=True)
+        rad_max = float((Y_ref - mean_y).norm(dim=1).max().clamp_min(1.0).item())
+        need_max = float(need.max().clamp_min(1e-3).item())
+        gen = torch.Generator(device="cpu").manual_seed(2026 + out_dim)
+        n_dirs = 256
+        dirs = torch.randn((n_dirs, out_dim), generator=gen, dtype=Y_ref.dtype)
+        dirs = (dirs / dirs.norm(dim=1, keepdim=True).clamp_min(1e-12)).to(dev)
+        # Shells spanning interior voids through outside the bounding sphere
+        shells = torch.linspace(0.35 * rad_max, rad_max + 2.5 * need_max, 8, device=dev, dtype=Y_ref.dtype)
+        cands = (mean_y[None, :, :] + shells[:, None, None] * dirs[None, :, :]).reshape(-1, out_dim)
 
-            grid = 64
-            lo = Y_ref.min(dim=0).values
-            hi = Y_ref.max(dim=0).values
-            span = float((hi - lo).max().clamp_min(1e-6))
-            need = 2.0 * radius
-            pad = 0.05 * span + float(need.max()) * 1.5
-            cell = (span + 2.0 * pad) / grid
-            origin = lo - pad
-            ijk = ((Y_ref - origin) / cell).long().clamp_(0, grid - 1)
-            occ = torch.zeros(grid * grid * grid, dtype=torch.bool, device=dev)
-            occ[ijk[:, 0] * (grid * grid) + ijk[:, 1] * grid + ijk[:, 2]] = True
-            clear = distance_transform_edt(~occ.view(grid, grid, grid).cpu().numpy()) * cell
-            clear_f = torch.as_tensor(clear, device=dev, dtype=Y_ref.dtype).reshape(-1)
-            axis = (torch.arange(grid, device=dev, dtype=Y_ref.dtype) + 0.5) * cell
-            gx = origin[0] + axis
-            gy = origin[1] + axis
-            gz = origin[2] + axis
-            coords = torch.cartesian_prod(gx, gy, gz)  # (grid^3, 3)
-            # Only keep cells that satisfy at least the minimum clearance needed (huge speedup)
-            target = center.clone()
-            for a in range(0, n_patch, 32):
-                b = min(a + 32, n_patch)
-                c_b = center[a:b]
-                d2 = torch.cdist(c_b, coords).square()
-                d2 = d2.masked_fill(clear_f[None, :] < need[a:b, None], float("inf"))
-                best = d2.argmin(dim=1)
-                ok = torch.isfinite(d2.gather(1, best[:, None])).flatten()
-                target[a:b] = torch.where(ok[:, None], coords[best], c_b)
-            return (target - center)[patch]
+        # Verified clearance of each candidate site against all nonempty patch spheres
+        nonempty = cnt > 0
+        c_ne = center[nonempty]
+        r_ne = radius[nonempty]
+        d_cands = torch.cdist(cands, c_ne) - r_ne[None, :]
+        clear = d_cands.min(dim=1).values  # guaranteed clearance to nearest occupied patch surface
 
-        # General d > 3: move outward away from the global mean (and nearest neighbor center)
-        # by 2 * radius, ensuring clean separation without exponential grid allocation.
-        mean_c = (cnt[:, None] * center).sum(dim=0) / cnt.sum().clamp_min(1.0)
-        outward = center - mean_c[None, :]
-        onorm = outward.norm(dim=1, keepdim=True)
-        # Fallback deterministic unit axis for a patch sitting right on the centroid
-        e0 = torch.zeros((1, out_dim), device=dev, dtype=Y_ref.dtype)
-        e0[0, 0] = 1.0
-        unit_dir = torch.where(onorm > 1e-6, outward / onorm.clamp_min(1e-6), e0)
-        shift_p = unit_dir * (2.0 * radius.clamp_min(1e-3))[:, None]
-        return shift_p[patch]
+        target = center.clone()
+        for a in range(0, n_patch, 64):
+            b = min(a + 64, n_patch)
+            d2 = torch.cdist(center[a:b], cands).square()
+            d2 = d2.masked_fill(clear[None, :] < need[a:b, None], float("inf"))
+            best = d2.argmin(dim=1)
+            ok = torch.isfinite(d2.gather(1, best[:, None])).flatten()
+            # Outermost shell always has clearance >= 2.5 * need_max > need, guaranteeing ok=True
+            target[a:b] = torch.where(ok[:, None], cands[best], cands[clear.argmax()].expand(b - a, -1))
+        return (target - center)[patch]
 
 
 def damped_newton_step_nd(

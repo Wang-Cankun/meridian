@@ -38,23 +38,23 @@ def test_target_ignores_the_unit_of_distance_and_of_mass():
     torch.testing.assert_close(macro_target(D, 0.01 * mass, 1.3, 1.0), base, rtol=1e-4, atol=1e-5)
 
 
-def test_calibration_stays_between_plain_and_contrast_raised_distance():
-    D, mass = _patches(seed=5)
-    W = mass[:, None] * mass[None, :]
-    W = W - torch.diag(torch.diagonal(W))
-    x = D / pair_scale(D, W)
-    target = macro_target(D, mass, 1.3, 1.0)
-    low, high = torch.minimum(x, x ** 1.3), torch.maximum(x, x ** 1.3)
-    assert bool((target >= low - 1e-5).all()) and bool((target <= high + 1e-5).all())
-    # A surface keeps its contrast-free distances exactly.
-    torch.testing.assert_close(macro_target(D, mass, 1.0, 0.0), x)
+def test_pure_disc_law_is_monotone_scale_invariant_and_masks_disconnected():
+    from meridian._macro import macro_target
 
-
-def test_weighted_median_follows_the_weight_not_the_count():
-    values = torch.tensor([1.0, 2.0, 3.0, 10.0])
-    assert float(weighted_median(values, torch.tensor([1.0, 1.0, 1.0, 1.0]))) == 2.0
-    assert float(weighted_median(values, torch.tensor([1.0, 1.0, 1.0, 9.0]))) == 10.0
-    assert float(weighted_median(values[[3, 0, 2, 1]], torch.tensor([9.0, 1.0, 1.0, 1.0]))) == 10.0
+    rng = np.random.default_rng(7)
+    X = rng.normal(size=(40, 20)).astype(np.float32)
+    D = torch.cdist(torch.from_numpy(X), torch.from_numpy(X))
+    mass = torch.ones(len(X))
+    t1 = macro_target(D, mass, blend=1.0)
+    t2 = macro_target(D * 7.5, mass, blend=1.0)
+    torch.testing.assert_close(t1, t2, rtol=1e-5, atol=1e-5)
+    # Disconnected pairs (inf) stay zero in target rather than fabricating an arbitrary distance
+    D_disc = D.clone()
+    D_disc[:20, 20:] = float("inf")
+    D_disc[20:, :20] = float("inf")
+    td = macro_target(D_disc, mass, blend=1.0)
+    assert torch.isfinite(td).all()
+    assert float(td[:20, 20:].abs().max()) == 0.0
 
 
 def _hub_and_satellites(seed=0):

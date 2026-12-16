@@ -13,7 +13,7 @@ import torch
 from ._cuda import squared_topk
 
 
-_WIDTH = 1024
+_WIDTH = 512
 
 
 def _interleave(x):

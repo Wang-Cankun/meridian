@@ -110,8 +110,8 @@ def fit_meridian_megascale(model, X_np: np.ndarray, atlas_size: int = 200_000,
     """Fit a density-tempered atlas, project every row, then refine in local charts."""
     from ._charts import refine
 
-    if not 4 <= atlas_size <= 250_000:
-        raise ValueError("atlas_size must be in [4, 250000]")
+    if atlas_size < 4:
+        raise ValueError("atlas_size must be in >= 4")
     if n_polish_epochs < 0 or chunk_size < 1:
         raise ValueError("Expected nonnegative n_polish_epochs and positive chunk_size")
     dev = get_device(model.device_str)
@@ -122,14 +122,10 @@ def fit_meridian_megascale(model, X_np: np.ndarray, atlas_size: int = 200_000,
     # Fit a separate instance so a failed streaming pass cannot leave a
     # partially fitted estimator or references to a stale device cache.
     atlas = copy.copy(model)._fit_reference(sample, atlas=True, population_size=len(X_np))
-    atlas._atlas_sharp = True
     del sample
     times.append(time.perf_counter())
-    # The rows streamed through the atlas are the fitted rows. None is treated as novel
-    # here; the largest novelty among them is the bar a later query has to clear.
-    atlas._stream_max = float("inf")
+    # Project training rows onto the atlas with the exact same placement & novelty law as transform().
     y = project_atlas(atlas, X_np, chunk_size=chunk_size, diagnostics=False)["Y"]
-    atlas._stream_max = float(atlas._dev_cache["stream_seen"])
     # Refinement reorders the whole map but never consults the frozen atlas.
     # Release its device mirror before allocating the stable-sort workspace.
     atlas._dev_cache = None

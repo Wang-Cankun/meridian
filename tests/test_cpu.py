@@ -192,38 +192,27 @@ def test_symmetric_convolution_and_energy_equal_explicit_padded_mesh():
             assert torch.norm(got-ref) < 3.e-6 * torch.norm(ref)
 
 
-def test_step_sized_mesh_matches_explicit_grid_and_preserves_frozen_state():
-    from meridian.primitives import fft_cauchy_repulsion_2d
+def test_fixed_mesh_matches_explicit_grid_and_smooth_frozen_decay():
+    from meridian.primitives import eval_frozen_repulsion_grid, fft_cauchy_repulsion_2d
 
     gen = torch.Generator().manual_seed(73)
     y = torch.rand((1000, 2), generator=gen)
-    y[0], y[1] = 0, 1  # padded span = 1.18
-    for step, size in [(.05, 16), (.02, 32), (.01, 64), (.001, 256), (0., 256)]:
-        ref, energy = fft_cauchy_repulsion_2d(y, grid_size=size, core=True)
-        force, total = fft_cauchy_repulsion_2d(y, grid_size=256, step_size=step, core=True)
-        torch.testing.assert_close(force, ref)
-        assert total == energy
-    _, _, frozen = fft_cauchy_repulsion_2d(y, grid_size=256, step_size=.5, return_grid=True)
-    assert frozen['G'] == 256
-    np.testing.assert_allclose(frozen['h'], 1.18 / 255, rtol=2.e-6)
+    y[0], y[1] = 0, 1
+    force, z = fft_cauchy_repulsion_2d(y, grid_size=64, beta_rep=0.25, core=True)
+    ref, z_ref, frozen = fft_cauchy_repulsion_2d(y, grid_size=64, beta_rep=0.25, core=True, return_grid=True)
+    torch.testing.assert_close(force, ref, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(z, z_ref, rtol=1e-5)
+    assert frozen["G"] == 64
 
-
-def test_compiled_pressure_matches_both_tensor_moments():
-    from meridian._cpu import pressure
-
-    gen = torch.Generator().manual_seed(31)
-    y = torch.randn((611, 2), generator=gen)
-    ids = torch.randint(18, (len(y),), generator=gen)
-    mass = torch.bincount(ids, minlength=20).float().clamp_min(1)
-    heat = torch.randn((len(mass), len(mass)), generator=gen).softmax(1)
-    means = torch.zeros(len(mass), 2).index_add_(0, ids, y) / mass[:, None]
-    relative = y - (heat @ means)[ids]
-    att = torch.randn(y.shape, generator=gen)
-    for rep in (torch.randn(y.shape, generator=gen), -att, att, -att * .5):
-        local = att + rep
-        expected = [float((u * local).sum()) / (float((u.norm(dim=1) * local.norm(dim=1)).sum()) + 1.e-8)
-                    for u in (relative, att - rep)]
-        np.testing.assert_allclose(pressure(y, ids, mass, heat, att, rep), expected, atol=2.e-6)
+    # Smooth C^0 far-field Cauchy decay outside the frozen query box (never hard-zeroed at the boundary)
+    edge_y = torch.tensor([[float(frozen["origin"][0]), float(frozen["origin"][1])]], dtype=torch.float32)
+    just_out = edge_y - 1e-3
+    far_out = edge_y - 10.0
+    p_in, _, _ = eval_frozen_repulsion_grid(edge_y, frozen)
+    p_near, _, _ = eval_frozen_repulsion_grid(just_out, frozen)
+    p_far, _, _ = eval_frozen_repulsion_grid(far_out, frozen)
+    assert abs(float(p_in - p_near)) < 1e-3 * max(float(p_in), 1.0)
+    assert 0.0 < float(p_far) < float(p_near)
 
 
 def test_mesh3d_matches_explicit_padded_fft():

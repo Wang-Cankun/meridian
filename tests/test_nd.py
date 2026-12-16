@@ -73,7 +73,7 @@ def test_fused_3d_chart_kernel_matches_reference():
     from meridian._charts_cuda import optimize_cuda_3d
 
     gen = torch.Generator().manual_seed(77)
-    x = torch.randn(2, 1024, 12, generator=gen).cuda()
+    x = torch.randn(2, 512, 12, generator=gen).cuda()
     y = x[:, :, :3].contiguous()
     y -= y.mean(1, keepdim=True)
     idx, weights = _graph(x, 15)
@@ -178,7 +178,7 @@ def test_fused_nd_chart_kernel_matches_reference(dim):
     from meridian._charts_cuda import optimize_cuda_nd
 
     gen = torch.Generator().manual_seed(77 + dim)
-    x = torch.randn(2, 1024, max(16, dim), generator=gen).cuda()
+    x = torch.randn(2, 512, max(16, dim), generator=gen).cuda()
     y = x[:, :, :dim].contiguous()
     y -= y.mean(1, keepdim=True)
     idx, weights = _graph(x, 15)

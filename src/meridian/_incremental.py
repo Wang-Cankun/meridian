@@ -13,7 +13,7 @@ from .primitives import (
     density_tempered_seeding,
     fft_cauchy_repulsion_2d,
     get_device,
-    ivf_exact_knn,
+    ivf_knn,
     symmetrize_knn_edges,
 )
 
@@ -114,7 +114,7 @@ def _frozen_reference_relax_new(
 
     # Exact k-NN of every new point inside [X_ref, X_new] (excluding self at N_ref + i)
     k_search = min(k_eff + 1, len(X_all))
-    nn_idx, nn_d = ivf_exact_knn(
+    nn_idx, nn_d = ivf_knn(
         X_all, ivf_c, ivf_a_all, k=k_search, n_probe=n_probe_eff, exclude_self=False, Q=X_new_t
     )
     self_ids = torch.arange(N_ref, N_ref + M, device=dev)[:, None]
@@ -125,8 +125,6 @@ def _frozen_reference_relax_new(
         nn_d = nn_d[keep].view(M, k_eff)
 
     _, sigma_new, p_dir = calibrate_local_affinities(nn_d)
-    if M < max(4, k_eff):
-        return Y_new_init_t, nn_idx, nn_d
 
     # Build directed edges from new points (0..M-1) -> all points (0..N_ref+M-1),
     # plus symmetrize new-to-new edges so novel clusters cohere strongly.
@@ -221,7 +219,7 @@ def _frozen_reference_relax_new(
             elif out_dim_r == 3:
                 from ._nd import fft_cauchy_repulsion_3d
                 grad_rep_all, _ = fft_cauchy_repulsion_3d(
-                    Y_comb, grid_size=min(int(model.grid_size), 96 if dev.type == "cuda" else 64),
+                    Y_comb, grid_size=min(int(model.grid_size), 80),
                     beta_rep=beta_rep, return_grid=False, mass_pt=None, core=model.core, step_size=lr,
                 )
             else:
@@ -269,44 +267,52 @@ def _partial_fit_frozen(model, X_new, *, atlas_size: int, n_update_epochs: int |
     N_ref_old = len(model._X_ref)
     k = getattr(model, "_k_eff", min(model.n_neighbors, max(1, N_ref_old - 1)))
 
-    if not getattr(model, "_is_atlas", False) and (N_ref_old + M) <= atlas_size:
+    cap = max(atlas_size, 4)
+    X_ref_old_t = model._X_ref.to(dev)
+    Y_ref_old_t = model._Y_ref.to(dev)
+    ivf_c = model._ivf_centroids.to(dev)
+    n_probe_eff = getattr(model, "_n_probe_eff", model.n_probe)
+
+    # Always relax new points against the frozen reference in chunks <= cap so
+    # placement physics is identical both below and above atlas_size (zero cliff).
+    Y_new_chunks = []
+    nn_idx_last = nn_d_last = None
+    for s0 in range(0, M, cap):
+        s1 = min(s0 + cap, M)
+        X_ch = torch.as_tensor(X_new_norm[s0:s1], device=dev, dtype=torch.float32)
+        Y_ch = torch.as_tensor(Y_new[s0:s1], device=dev, dtype=torch.float32)
+        a_ch = _assign_to_centroids(X_ch, ivf_c)
+        ivf_a_ch = torch.cat([model._ivf_assign.to(dev), a_ch], dim=0)
+        Y_rel, nn_idx_last, nn_d_last = _frozen_reference_relax_new(
+            model, X_ref_old_t, Y_ref_old_t, X_ch, Y_ch,
+            ivf_c, ivf_a_ch, k, n_probe_eff, n_epochs=n_update_epochs,
+        )
+        Y_new_chunks.append(Y_rel.detach().cpu().numpy().astype(np.float32))
+    Y_new = np.concatenate(Y_new_chunks, axis=0)
+    model.embedding_ = np.concatenate([model.embedding_, Y_new], axis=0)
+
+    if not getattr(model, "_is_atlas", False) and (N_ref_old + M) <= cap:
         X_new_t = torch.as_tensor(X_new_norm, device=dev, dtype=torch.float32)
-        Y_new_t = torch.as_tensor(Y_new, device=dev, dtype=torch.float32)
-        # Standard exact-append living index with frozen-reference relaxation of Y_new
-        X_ref_old_t = model._X_ref.to(dev)
-        Y_ref_old_t = model._Y_ref.to(dev)
-        ivf_c = model._ivf_centroids.to(dev)
+        Y_new_relaxed = torch.as_tensor(Y_new, device=dev, dtype=torch.float32)
         new_ivf_a = _assign_to_centroids(X_new_t, ivf_c)
         ivf_a_all = torch.cat([model._ivf_assign.to(dev), new_ivf_a], dim=0)
-        n_probe_eff = getattr(model, "_n_probe_eff", model.n_probe)
-        Y_new_relaxed, nn_idx, nn_d = _frozen_reference_relax_new(
-            model, X_ref_old_t, Y_ref_old_t, X_new_t, Y_new_t,
-            ivf_c, ivf_a_all, k, n_probe_eff, n_epochs=n_update_epochs,
-        )
-        Y_new = Y_new_relaxed.detach().cpu().numpy().astype(np.float32)
-        _, sigma_new, _ = calibrate_local_affinities(nn_d)
-
+        _, sigma_new, _ = calibrate_local_affinities(nn_d_last)
         X_ref_all = torch.cat([X_ref_old_t, X_new_t], dim=0)
         Y_ref_all = torch.cat([Y_ref_old_t, Y_new_relaxed], dim=0)
-        model.embedding_ = np.concatenate([model.embedding_, Y_new], axis=0)
         model._X_ref = X_ref_all.detach().cpu()
         model._Y_ref = Y_ref_all.detach().cpu()
         model._ivf_assign = ivf_a_all.detach().cpu()
         model._sigma_ref = torch.cat([model._sigma_ref.to(dev), sigma_new], dim=0).detach().cpu()
-        model._ood_state = _merge_ood_state_append(model._ood_state, nn_idx, nn_d)
+        model._ood_state = _merge_ood_state_append(model._ood_state, nn_idx_last, nn_d_last)
         model._n_ref = len(X_ref_all)
         _refresh_atlas_auxiliary(model, dev)
     else:
-        model.embedding_ = np.concatenate([model.embedding_, Y_new], axis=0)
-        # Bounded atlas regime: keep _X_ref <= atlas_size while absorbing new/novel populations
+        # Pure memory-cap step: keep _X_ref <= atlas_size while absorbing relaxed new populations
         model._is_atlas = True
-        model._atlas_sharp = True
         N_total = len(model.embedding_)
         rng = np.random.default_rng(model.seed + N_total)
-        cap = max(atlas_size, 4)
 
         if M > cap:
-            # Bound device memory when streaming a very large batch (> atlas_size)
             sub_idx = np.sort(rng.choice(M, size=cap, replace=False))
             X_new_t = torch.as_tensor(X_new_norm[sub_idx], device=dev, dtype=torch.float32)
             Y_new_t = torch.as_tensor(Y_new[sub_idx], device=dev, dtype=torch.float32)
@@ -334,7 +340,7 @@ def _partial_fit_frozen(model, X_new, *, atlas_size: int, n_update_epochs: int |
         ivf_c = model._ivf_centroids.to(dev)
         ivf_a_all = _assign_to_centroids(X_ref_all, ivf_c)
         n_probe_eff = getattr(model, "_n_probe_eff", model.n_probe)
-        knn_idx, knn_d = ivf_exact_knn(
+        knn_idx, knn_d = ivf_knn(
             X_ref_all, ivf_c, ivf_a_all, k=k, n_probe=n_probe_eff, exclude_self=True
         )
         _, sigma_all, _ = calibrate_local_affinities(knn_d)
@@ -348,12 +354,6 @@ def _partial_fit_frozen(model, X_new, *, atlas_size: int, n_update_epochs: int |
         model._list_links = links.detach().cpu()
         model._ood_state = fit_ood_state(routed_idx, routed_d)
         model._n_ref = len(X_ref_all)
-        prev_smax = getattr(model, "_stream_max", None)
-        cur_max = float(np.max(nov_batch)) if len(nov_batch) else -float("inf")
-        if prev_smax is None or not math.isfinite(prev_smax):
-            model._stream_max = float(model._ood_state["null"][-1].item())
-        else:
-            model._stream_max = max(float(prev_smax), cur_max)
         _refresh_atlas_auxiliary(model, dev)
 
     model._dev_cache = None
@@ -406,7 +406,7 @@ def _warm_relax_reference(
     ivf_centroids, ivf_assign, _ = density_tempered_seeding(
         X_t, n_landmarks=M_ivf, alpha=model.alpha_seed, seed=model.seed, n_lloyd=2
     )
-    knn_idx, knn_dists = ivf_exact_knn(
+    knn_idx, knn_dists = ivf_knn(
         X_t, ivf_centroids, ivf_assign, k=k_eff, n_probe=n_probe_eff, exclude_self=True
     )
     _, sigma, p_dir = calibrate_local_affinities(knn_dists)
@@ -466,7 +466,7 @@ def _warm_relax_reference(
         edge_src, edge_dst, edge_w, M_macro, alpha_dens_eff, alpha_pt,
     )
     H_vir, hard_mass = _heat_virial_operator(
-        macro_assign, edge_src, edge_dst, edge_w, M_macro, tau=5.0,
+        macro_assign, edge_src, edge_dst, edge_w, M_macro, tau=math.log(max(M_macro, 2)),
     )
     pop_n = N if population_size is None else max(N, int(population_size))
     obs_frac = float(N) / float(pop_n)
@@ -475,7 +475,8 @@ def _warm_relax_reference(
     with torch.no_grad():
         Y = torch.as_tensor(Y_init_np, device=dev, dtype=torch.float32).clone()
         Y = Y - Y.mean(dim=0, keepdim=True)
-        delta_eff = float(model.delta_res) * (1.0 + 0.41 * w_2d)
+        surf_gain = math.sqrt((out_dim + 2.0) / float(out_dim)) - 1.0
+        delta_eff = float(model.delta_res) * (1.0 + surf_gain * w_2d)
         if out_dim == 2:
             rms_target = max(6.0, delta_eff * math.sqrt(float(N) / math.pi))
         elif out_dim == 3:
@@ -501,7 +502,7 @@ def _warm_relax_reference(
         if use_cpu_2d:
             from ._cpu import Landmarks, adam_step, pressure
             landmarks = Landmarks(lm_idx, B_vals, lm_mass)
-        grid_3d = min(int(model.grid_size), 96 if dev.type == "cuda" else 64)
+        grid_3d = min(int(model.grid_size), 80)
 
         auto_stop = n_update_epochs is None
         n_steps = max(20, int(model.n_epochs // 2)) if auto_stop else max(1, int(n_update_epochs))
@@ -595,12 +596,15 @@ def _warm_relax_reference(
                         break
                 else:
                     settled = 0
-            if beta_dyn < beta_cap * 0.98 or vir_scale <= 0.0:
-                k_left = max(1, n_steps - epoch + 1)
-                rms_cur = max(0.5, float(torch.sqrt((Y * Y).sum(dim=1).mean()).item()))
-                Y = Y * ((rms_target / rms_cur) ** (1.0 / k_left))
+            k_left = max(1, n_steps - epoch + 1)
+            rms_cur = max(0.5, float(torch.sqrt((Y * Y).sum(dim=1).mean()).item()))
+            w_ramp = 1.0 - max(0.0, vir_scale) * ((beta_dyn / beta_cap) ** 4)
+            Y = Y * ((rms_target / rms_cur) ** (w_ramp / float(k_left)))
             Y = Y - Y.mean(dim=0, keepdim=True)
 
+        if not atlas and N >= 4:
+            from ._charts import refine_on_device
+            Y = refine_on_device(X_t, Y, k_eff, 20)
         Z_final = _compute_barycenters(Y, lm_idx, B_vals, lm_mass)
         if out_dim == 2:
             _, _, grid_state = fft_cauchy_repulsion_2d(
@@ -629,7 +633,6 @@ def _warm_relax_reference(
     model._ood_state = fit_ood_state(knn_idx, knn_dists)
     model._shift_ref = fit_open_space(Y, macro_assign, M_macro).detach().cpu()
     model._patch_size = N / M_macro
-    model._stream_max = float(model._ood_state["null"][-1].item()) if atlas else None
     model.beta_eq_ = float(beta_dyn)
     model.embedding_ = Y.detach().cpu().numpy().astype(np.float32)
     model._X_ref = X_t.detach().cpu()
@@ -672,7 +675,7 @@ def _partial_fit_joint(model, X_new, *, n_update_epochs: int | None, atlas_size:
         X_old_ref = model._X_ref.numpy().astype(np.float64)
         X_new_arr = preprocess_transform(X_new, metric, None, 1.0).astype(np.float64)
 
-    if not getattr(model, "_is_atlas", False) and (N_old + M) <= 250_000 and len(X_old_ref) == N_old:
+    if not getattr(model, "_is_atlas", False) and (N_old + M) <= atlas_size and len(X_old_ref) == N_old:
         X_all = np.concatenate([X_old_ref, X_new_arr], axis=0)
         Y_init = np.concatenate([Y_old, Y_new_init], axis=0)
         _warm_relax_reference(model, X_all, Y_init, atlas=False, population_size=len(X_all), n_update_epochs=steps)
@@ -698,7 +701,6 @@ def _partial_fit_joint(model, X_new, *, n_update_epochs: int | None, atlas_size:
     Y_atlas_init = np.concatenate([Y_ref_old_kept, Y_new_init[add_idx]], axis=0)
 
     _warm_relax_reference(model, X_atlas, Y_atlas_init, atlas=True, population_size=N_total, n_update_epochs=steps)
-    model._atlas_sharp = True
 
     # Smoothly transfer atlas displacement (Y_ref_new[:n_keep] - Y_ref_old_kept) onto Y_old via k-NN in 2D
     n_keep = len(keep_idx)

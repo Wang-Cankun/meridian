@@ -143,15 +143,8 @@ def normalize_chunk_torch(
 # ---------------------------------------------------------------------------
 
 def _run_numba(kernel, *args):
-    previous = get_num_threads()
-    limit = torch.get_num_threads()
-    if previous <= limit:
-        return kernel(*args)
-    set_num_threads(limit)
-    try:
-        return kernel(*args)
-    finally:
-        set_num_threads(previous)
+    from ._cpu import _compute
+    return _compute(kernel, *args)
 
 
 @njit(cache=True)
@@ -617,15 +610,9 @@ def parse_precomputed_fit(
         best_d = np.take_along_axis(best_d, ord_s, axis=1)
         best_m = np.take_along_axis(best_m, ord_s, axis=1)
 
-    # Replace infinite inter-component distances in D_macro with a clean finite separation
-    fin_off = D_macro_np[np.isfinite(D_macro_np) & (D_macro_np > 0.0)]
-    if len(fin_off) > 0:
-        med_f = float(np.median(fin_off))
-        mad_f = float(1.4826 * np.median(np.abs(fin_off - med_f)))
-        d_disc = med_f + mad_f
-    else:
-        d_disc = 1.0
-    D_macro_np = np.where(np.isfinite(D_macro_np), D_macro_np, np.float32(d_disc))
+    # Keep infinite inter-component distances as inf so disconnected components
+    # receive zero macro weight instead of a fabricated inter-component distance.
+    D_macro_np = np.minimum(D_macro_np, D_macro_np.T)
     np.fill_diagonal(D_macro_np, 0.0)
 
     # Soft barycenter weights (zero weight for unreachable inf landmarks)
@@ -638,13 +625,10 @@ def parse_precomputed_fit(
     sigma_b = np.maximum(d_max_row - d0, 1e-6)
     safe_diff = np.where(fin_b, np.maximum(best_d - d0, 0.0), 0.0)
     w_b = np.where(fin_b, np.exp(-(safe_diff / sigma_b) * 2.0), 0.0).astype(np.float32)
-    # Fallback for completely isolated node: assign unit weight to landmark 0
-    zero_row = w_b.sum(axis=1) <= 1e-12
-    if zero_row.any():
-        w_b[zero_row, 0] = 1.0
-        best_m[zero_row, 0] = 0
-        macro_assign_np[zero_row] = 0
-    w_b /= np.maximum(w_b.sum(axis=1, keepdims=True), 1e-12)
+    # Isolated nodes with no finite landmark distances keep zero barycenter weight
+    # (no artificial gluing to landmark 0).
+    row_sum = w_b.sum(axis=1, keepdims=True)
+    w_b = np.where(row_sum > 1e-12, w_b / np.maximum(row_sum, 1e-12), 0.0).astype(np.float32)
 
     lm_mass_np = np.zeros(M_macro, dtype=np.float32)
     np.add.at(lm_mass_np, best_m.reshape(-1), w_b.reshape(-1))

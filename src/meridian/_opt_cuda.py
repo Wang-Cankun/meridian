@@ -177,9 +177,7 @@ extern "C" __global__ void cic_gather_2d(
     const float uy = (Y[2 * p + 1] - origin[1]) * inv_h;
     const float u = fmaxf(0.f, fminf(ux, top));
     const float v = fmaxf(0.f, fminf(uy, top));
-    const float du = ux - u;
-    const float dv = uy - v;
-    const float decay = 1.f / (1.f + (du * du + dv * dv) * (h * h));
+    const float decay = 1.f;
     const int ix = int(u);
     const int iy = int(v);
     const float fx = u - float(ix);
@@ -251,8 +249,7 @@ extern "C" __global__ void cic_gather_3d(
     const float u = fmaxf(0.f, fminf(ux, top));
     const float v = fmaxf(0.f, fminf(uy, top));
     const float w = fmaxf(0.f, fminf(uz, top));
-    const float du = ux - u, dv = uy - v, dw = uz - w;
-    const float decay = 1.f / (1.f + (du * du + dv * dv + dw * dw) * (h * h));
+    const float decay = 1.f;
     const int ix = int(u), iy = int(v), iz = int(w);
     const float fx = u - float(ix), fy = v - float(iy), fz = w - float(iz);
     const float ox = 1.f - fx, oy = 1.f - fy, oz = 1.f - fz;
