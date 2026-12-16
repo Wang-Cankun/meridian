@@ -7,6 +7,11 @@
 
 **MERIDIAN** is a zero-tuning PyTorch + Numba manifold embedding algorithm (no dataset-specific tuning knobs) built from one unified continuous formulation that balances **local neighborhood fidelity** with **long-range global geometry** in **2D, 3D, or arbitrary dimensions**, supports **Euclidean, cosine, correlation, precomputed sparse graphs, and `AnnData`**, runs **sub-second on GPU (`0.53–1.00 s` for 10k–70k in 2D and 3D)** and **faster than both default and opt-in Adam `umap-learn` on multi-core CPUs in 2D**, provides **zero-drift online `transform()` and incremental `partial_fit()`**, and scales on a single GPU to **100M+ points in ~24 seconds**.
 
+https://github.com/user-attachments/assets/e0ce1ad6-e28f-4232-8fa7-b83f8a99a421
+
+*MERIDIAN — The Other Tusk (4:48 explainer; [full 1080p60 master MP4](https://github.com/openevidence/meridian/releases/download/v0.6.0/MERIDIAN_explainer_1080p60.mp4)).*
+
+
 ```bash
 pip install meridian-embed
 ```
